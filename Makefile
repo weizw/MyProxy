@@ -1,4 +1,6 @@
-.PHONY: all build build-arm clean test test-unit test-integration test-pg-unsupported bench tpcc run docker-build docker-push help
+.PHONY: all build build-arm clean test test-unit test-integration test-pg-unsupported bench tpcc run \
+	docker-build docker-build-amd64 docker-build-arm64 \
+	docker-save-amd64 docker-save-arm64 docker-release-local docker-push help
 
 BINARY_NAME=aproxy
 VERSION?=dev
@@ -23,7 +25,12 @@ help:
 	@echo "  bench              - Run benchmarks"
 	@echo "  tpcc               - Run industry-standard TPC-C benchmark (go-tpc)"
 	@echo "  run                - Build and run the proxy"
-	@echo "  docker-build       - Build Docker image"
+	@echo "  docker-build       - Build Docker image (native arch)"
+	@echo "  docker-build-amd64 - Build linux/amd64 Docker image"
+	@echo "  docker-build-arm64 - Build linux/arm64 Docker image"
+	@echo "  docker-save-amd64  - Build amd64 image and export tar to dist/"
+	@echo "  docker-save-arm64  - Build arm64 image and export tar to dist/"
+	@echo "  docker-release-local - Build and export both amd64+arm64 tars to dist/"
 	@echo "  docker-push        - Push Docker image"
 
 build:
@@ -142,8 +149,34 @@ run: build
 	./bin/$(BINARY_NAME) -config configs/config.yaml
 
 docker-build:
-	@echo "Building Docker image..."
+	@echo "Building Docker image (native arch)..."
 	docker build -t aproxy:$(VERSION) -f deployments/docker/Dockerfile .
+
+docker-build-amd64:
+	@echo "Building Docker image (linux/amd64, native-speed cross-compile)..."
+	docker buildx build --platform linux/amd64 --load \
+		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg DATE=$(DATE) \
+		-t aproxy:$(VERSION)-amd64 -f deployments/docker/Dockerfile .
+
+docker-build-arm64:
+	@echo "Building Docker image (linux/arm64, native-speed cross-compile)..."
+	docker buildx build --platform linux/arm64 --load \
+		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg DATE=$(DATE) \
+		-t aproxy:$(VERSION)-arm64 -f deployments/docker/Dockerfile .
+
+docker-save-amd64: docker-build-amd64
+	@echo "Exporting linux/amd64 image to dist/aproxy-$(VERSION)-amd64.tar..."
+	@mkdir -p dist
+	docker save aproxy:$(VERSION)-amd64 -o dist/aproxy-$(VERSION)-amd64.tar
+
+docker-save-arm64: docker-build-arm64
+	@echo "Exporting linux/arm64 image to dist/aproxy-$(VERSION)-arm64.tar..."
+	@mkdir -p dist
+	docker save aproxy:$(VERSION)-arm64 -o dist/aproxy-$(VERSION)-arm64.tar
+
+docker-release-local: docker-save-amd64 docker-save-arm64
+	@echo "Done. Exported images:"
+	@ls -lh dist/
 
 docker-push:
 	@echo "Pushing Docker image..."

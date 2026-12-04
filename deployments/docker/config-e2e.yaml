@@ -6,11 +6,11 @@ server:
   write_timeout: 30s
 
 postgres:
-  host: "postgres"
-  port: 5432
-  database: "test"
-  user: "myproxy"
-  password: "myproxy"
+  host: "192.168.1.44"
+  port: 25432
+  database: "td_merchant"
+  user: "postgres"
+  password: "Vbase@123"
   max_pool_size: 20
   connection_mode: "session_affinity"
   ssl_mode: "disable"

@@ -29,12 +29,19 @@ type Config struct {
 	Mode        ConnectionMode
 }
 
+// sessionConn tracks the dedicated connection of a MySQL session and the
+// PG database it is attached to (a session switches databases on USE).
+type sessionConn struct {
+	conn     *pgx.Conn
+	database string
+}
+
 type Pool struct {
 	config *Config
 	pool   *pgxpool.Pool
 	mode   ConnectionMode
 
-	sessionConns map[string]*pgx.Conn
+	sessionConns map[string]*sessionConn
 	mu           sync.RWMutex
 }
 
@@ -92,73 +99,137 @@ func NewPool(cfg *Config) (*Pool, error) {
 		config:       cfg,
 		pool:         pool,
 		mode:         cfg.Mode,
-		sessionConns: make(map[string]*pgx.Conn),
+		sessionConns: make(map[string]*sessionConn),
 	}, nil
 }
 
 func (p *Pool) AcquireForSession(ctx context.Context, sessionID string) (*pgx.Conn, error) {
+	return p.AcquireForSessionInDatabase(ctx, sessionID, p.config.Database)
+}
+
+// AcquireForSessionInDatabase returns the session's dedicated connection,
+// attached to the requested database. If the session already holds a
+// connection to a different database (the client issued USE <other-db>),
+// the old connection is closed and a new one is created. In pooled mode a
+// connection is drawn from the per-database shared pool. The database must
+// be a validated name (the caller resolves and rejects unknown names).
+func (p *Pool) AcquireForSessionInDatabase(ctx context.Context, sessionID, database string) (*pgx.Conn, error) {
+	if database == "" {
+		database = p.config.Database
+	}
+
 	if p.mode == ModeSessionAffinity || p.mode == ModeHybrid {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 
-		if conn, exists := p.sessionConns[sessionID]; exists {
-			return conn, nil
+		if sc, exists := p.sessionConns[sessionID]; exists {
+			if sc.database == database {
+				return sc.conn, nil
+			}
+			// Database switch: drop the old connection (the session cannot
+			// be in a transaction — the handler rejects USE then).
+			sc.conn.Close(context.Background())
+			delete(p.sessionConns, sessionID)
 		}
 
-		connString := fmt.Sprintf(
-			"postgres://%s:%s@%s:%d/%s?sslmode=%s",
-			p.config.User,
-			p.config.Password,
-			p.config.Host,
-			p.config.Port,
-			p.config.Database,
-			p.config.SSLMode,
-		)
-
-		// Parse and configure connection to use Simple Query Protocol (Text Format)
-		connConfig, err := pgx.ParseConfig(connString)
+		conn, err := p.connectDedicated(ctx, database)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse connection string: %w", err)
-		}
-		connConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-
-		conn, err := pgx.ConnectConfig(ctx, connConfig)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create dedicated connection: %w", err)
+			return nil, err
 		}
 
-		// Set timezone to match system local timezone
-		_, offset := time.Now().Zone()
-		offsetHours := offset / 3600
-		tz := fmt.Sprintf("%+03d", offsetHours)
-		if _, err := conn.Exec(ctx, "SET timezone = '"+tz+"'"); err != nil {
-			conn.Close(ctx)
-			return nil, fmt.Errorf("failed to set timezone: %w", err)
-		}
-
-		p.sessionConns[sessionID] = conn
+		p.sessionConns[sessionID] = &sessionConn{conn: conn, database: database}
 		return conn, nil
 	}
 
-	conn, err := p.pool.Acquire(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to acquire connection from pool: %w", err)
+	// Pooled mode: reuse the shared pool for the configured database; for
+	// other databases fall back to a dedicated connection per session
+	// (MySQL sessions need a stable search_path, which pooled connections
+	// cannot guarantee across databases).
+	if database == p.config.Database {
+		conn, err := p.pool.Acquire(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to acquire connection from pool: %w", err)
+		}
+		return conn.Conn(), nil
 	}
 
-	return conn.Conn(), nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if sc, exists := p.sessionConns[sessionID]; exists {
+		if sc.database == database {
+			return sc.conn, nil
+		}
+		sc.conn.Close(context.Background())
+		delete(p.sessionConns, sessionID)
+	}
+	conn, err := p.connectDedicated(ctx, database)
+	if err != nil {
+		return nil, err
+	}
+	p.sessionConns[sessionID] = &sessionConn{conn: conn, database: database}
+	return conn, nil
+}
+
+// DefaultDatabase returns the database configured in the pool.
+func (p *Pool) DefaultDatabase() string {
+	return p.config.Database
+}
+
+// ConnectTemporary opens a standalone connection to the given database,
+// detached from any session. Callers must Close it when done. Used for
+// cross-database metadata queries (SHOW TABLES FROM <other-db>) that must
+// not disturb the session's connection or search_path.
+func (p *Pool) ConnectTemporary(ctx context.Context, database string) (*pgx.Conn, error) {
+	return p.connectDedicated(ctx, database)
+}
+
+// connectDedicated opens a new dedicated connection to the given database
+// configured for the Simple Query Protocol (Text Format) and the local
+// timezone, matching the pool's connection settings.
+func (p *Pool) connectDedicated(ctx context.Context, database string) (*pgx.Conn, error) {
+	connString := fmt.Sprintf(
+		"postgres://%s:%s@%s:%d/%s?sslmode=%s",
+		p.config.User,
+		p.config.Password,
+		p.config.Host,
+		p.config.Port,
+		database,
+		p.config.SSLMode,
+	)
+
+	// Parse and configure connection to use Simple Query Protocol (Text Format)
+	connConfig, err := pgx.ParseConfig(connString)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse connection string: %w", err)
+	}
+	connConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+
+	conn, err := pgx.ConnectConfig(ctx, connConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create dedicated connection: %w", err)
+	}
+
+	// Set timezone to match system local timezone
+	_, offset := time.Now().Zone()
+	offsetHours := offset / 3600
+	tz := fmt.Sprintf("%+03d", offsetHours)
+	if _, err := conn.Exec(ctx, "SET timezone = '"+tz+"'"); err != nil {
+		conn.Close(ctx)
+		return nil, fmt.Errorf("failed to set timezone: %w", err)
+	}
+
+	return conn, nil
 }
 
 func (p *Pool) ReleaseForSession(sessionID string) error {
-	if p.mode == ModeSessionAffinity || p.mode == ModeHybrid {
-		p.mu.Lock()
-		defer p.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
-		if conn, exists := p.sessionConns[sessionID]; exists {
-			ctx := context.Background()
-			err := conn.Close(ctx)
-			delete(p.sessionConns, sessionID)
-			return err
-		}
+	if sc, exists := p.sessionConns[sessionID]; exists {
+		ctx := context.Background()
+		err := sc.conn.Close(ctx)
+		delete(p.sessionConns, sessionID)
+		return err
 	}
 
 	return nil
@@ -173,8 +244,8 @@ func (p *Pool) Close() {
 	defer p.mu.Unlock()
 
 	ctx := context.Background()
-	for sessionID, conn := range p.sessionConns {
-		conn.Close(ctx)
+	for sessionID, sc := range p.sessionConns {
+		sc.conn.Close(ctx)
 		delete(p.sessionConns, sessionID)
 	}
 

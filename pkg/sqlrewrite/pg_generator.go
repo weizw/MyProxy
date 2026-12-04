@@ -4,6 +4,7 @@ package sqlrewrite
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -193,6 +194,10 @@ func (g *PGGenerator) PostProcess(sql string) string {
 	// Remove MySQL character set prefixes from string literals
 	// Examples: _UTF8MB4'text', _UTF8'text', _LATIN1'text', etc.
 	sql = g.removeCharsetPrefixes(sql)
+
+	// Convert MySQL binary write syntax (0x literals, UNHEX(), HEX())
+	// to PostgreSQL bytea equivalents.
+	sql = g.convertBinaryLiterals(sql)
 
 	// Fix PostgreSQL special keywords that should not have parentheses
 	sql = strings.ReplaceAll(sql, "CURRENT_TIMESTAMP()", "CURRENT_TIMESTAMP")
@@ -1342,6 +1347,16 @@ func (g *PGGenerator) convertTypes(sql string) string {
 	result = replaceWord(result, "LONGTEXT", "TEXT")
 	result = replaceWord(result, "longtext", "text")
 
+	// BINARY(N) / VARBINARY(N) -> BYTEA (PostgreSQL bytea has no length
+	// modifier). Parenthesized forms first, then bare forms. \b keeps
+	// _binary'...' string introducers untouched (underscore is a word
+	// character, so there is no boundary inside _binary).
+	result = binaryTypeLenPattern.ReplaceAllString(result, "BYTEA")
+	result = replaceWord(result, "VARBINARY", "BYTEA")
+	result = replaceWord(result, "varbinary", "bytea")
+	result = replaceWord(result, "BINARY", "BYTEA")
+	result = replaceWord(result, "binary", "bytea")
+
 	// NOTE: TINYBLOB, MEDIUMBLOB, LONGBLOB are converted to BLOB at AST level
 	// But we still need to convert BLOB -> BYTEA at the string level
 	// because TiDB RestoreSQL outputs "BLOB" not "BYTEA"
@@ -1352,6 +1367,52 @@ func (g *PGGenerator) convertTypes(sql string) string {
 	result = replaceWord(result, "JSON", "JSONB")
 	result = replaceWord(result, "json", "jsonb")
 
+	return result
+}
+
+// binaryTypeLenPattern matches BINARY(N) / VARBINARY(N) type declarations.
+var binaryTypeLenPattern = regexp.MustCompile(`(?i)\b(?:VAR)?BINARY\s*\(\s*\d+\s*\)`)
+
+// hexLiteralPattern matches MySQL 0x<hex> binary-string literals (pairs of
+// hex digits only, like MySQL). PostgreSQL parses 0x... as an integer, so
+// these must become bytea hex literals.
+var hexLiteralPattern = regexp.MustCompile(`\b0x((?:[0-9A-Fa-f]{2})+)\b`)
+
+// xHexLiteralPattern matches MySQL X'hex' / x'hex' binary-string literals.
+// The TiDB parser rewrites 0x... input to this form (lowercased) when the
+// statement goes through the full AST pipeline. PostgreSQL would parse
+// X'...' as a BIT bit-string, not bytea, so these must be rewritten too.
+var xHexLiteralPattern = regexp.MustCompile(`(?i)\bX'((?:[0-9A-Fa-f]{2})+)'`)
+
+// unhexLiteralPattern matches UNHEX('...') with a single quoted literal.
+// The general form UNHEX(expr) cannot be safely rewritten by regex.
+var unhexLiteralPattern = regexp.MustCompile(`(?i)\bUNHEX\s*\(\s*'([^']*)'\s*\)`)
+
+// hexFuncPattern matches HEX(arg) with a single non-parenthesized argument.
+// HEX(CONCAT(...)) is left untouched (cannot safely inject the second
+// argument by regex).
+var hexFuncPattern = regexp.MustCompile(`(?i)\bHEX\s*\(([^()]*)\)`)
+
+// convertBinaryLiterals rewrites MySQL binary write syntax to PostgreSQL:
+//
+//	0xC36A... / X'C36A...' -> '\xC36A...'::bytea   (MySQL hex literals are
+//	                          binary strings; PG would read 0x... as an
+//	                          integer and X'...' as a BIT bit-string)
+//	UNHEX('C36A...')        -> decode('C36A...', 'hex')
+//	HEX(id)                 -> encode(id, 'hex')     (reading UUIDs as hex)
+//
+// The TiDB parser rewrites 0x... input to the X'...' form (lowercased)
+// when a statement goes through the full AST pipeline, so both patterns
+// are handled.
+//
+// Caveat: the rare pattern of 0x used as an integer literal (e.g.
+// WHERE flags = 0x01 against an int column) stops working, matching
+// MySQL's binary-string semantics of 0x instead of PG's integer reading.
+func (g *PGGenerator) convertBinaryLiterals(sql string) string {
+	result := hexLiteralPattern.ReplaceAllString(sql, `'\x$1'::bytea`)
+	result = xHexLiteralPattern.ReplaceAllString(result, `'\x$1'::bytea`)
+	result = unhexLiteralPattern.ReplaceAllString(result, `decode('$1', 'hex')`)
+	result = hexFuncPattern.ReplaceAllString(result, `encode($1, 'hex')`)
 	return result
 }
 

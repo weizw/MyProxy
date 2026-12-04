@@ -3,6 +3,8 @@ package mapper
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -21,9 +23,9 @@ func (se *ShowEmulator) HandleShowCommand(ctx context.Context, conn *pgx.Conn, s
 		return se.showDatabases(ctx, conn)
 	}
 
-	if strings.HasPrefix(upperSQL, "SHOW TABLES") {
-		return se.showTables(ctx, conn, sql)
-	}
+	// SHOW [FULL] TABLES and SHOW TABLE STATUS are handled by the caller
+	// (ConnectionHandler) before dispatch: their FROM/IN name may refer to
+	// another cluster database, which the handler resolves and connects to.
 
 	if strings.HasPrefix(upperSQL, "SHOW COLUMNS") || strings.HasPrefix(upperSQL, "SHOW FIELDS") ||
 		strings.HasPrefix(upperSQL, "SHOW FULL COLUMNS") || strings.HasPrefix(upperSQL, "SHOW FULL FIELDS") {
@@ -86,47 +88,202 @@ func (se *ShowEmulator) HandleShowCommand(ctx context.Context, conn *pgx.Conn, s
 }
 
 func (se *ShowEmulator) showDatabases(ctx context.Context, conn *pgx.Conn) (pgx.Rows, error) {
-	query := `
-		SELECT schema_name AS "Database"
-		FROM information_schema.schemata
-		WHERE schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-		ORDER BY schema_name
-	`
-	return conn.Query(ctx, query)
+	// One proxy serves the whole cluster: a MySQL "database" is one PG
+	// database (defaulting to its public schema), so list every business
+	// database, hiding system databases.
+	return conn.Query(ctx, ShowDatabasesSQL())
 }
 
-func (se *ShowEmulator) showTables(ctx context.Context, conn *pgx.Conn, sql string) (pgx.Rows, error) {
-	var schemaName string
+// showTablesPattern matches SHOW TABLES and SHOW FULL TABLES (FULL optional).
+var showTablesPattern = regexp.MustCompile(`(?i)^\s*SHOW\s+(?:FULL\s+)?TABLES\b`)
 
-	upperSQL := strings.ToUpper(sql)
-	if strings.Contains(upperSQL, "FROM") || strings.Contains(upperSQL, "IN") {
-		parts := strings.Fields(sql)
-		for i, part := range parts {
-			if (strings.ToUpper(part) == "FROM" || strings.ToUpper(part) == "IN") && i+1 < len(parts) {
-				schemaName = strings.Trim(parts[i+1], "`\"';")
-				break
-			}
+var showTablesFullPattern = regexp.MustCompile(`(?i)^\s*SHOW\s+FULL\s+TABLES\b`)
+
+// showTablesFromPattern captures the schema in [FROM|IN] <schema>, with
+// optional backticks (Navicat sends FROM `<db>`).
+var showTablesFromPattern = regexp.MustCompile("(?i)\\b(?:FROM|IN)\\s+`?([A-Za-z0-9_$-]+)`?")
+
+// showTablesLikePattern captures the LIKE pattern of SHOW TABLES LIKE 'pat'.
+var showTablesLikePattern = regexp.MustCompile(`(?i)\bLIKE\s+'([^']*)'`)
+
+// showTablesTypeWherePattern captures the WHERE Table_type <op> 'literal'
+// filter GUI clients use, e.g. WHERE Table_type != 'VIEW'.
+var showTablesTypeWherePattern = regexp.MustCompile("(?i)\\b`?Table_type`?\\s*(!=|<>|=|NOT\\s+LIKE|LIKE)\\s*['\"]([^'\"]*)['\"]")
+
+// sanitizeIdentHeader makes an arbitrary schema name safe to embed in a
+// quoted SQL column alias (the Tables_in_<db> header).
+func sanitizeIdentHeader(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	return b.String()
+}
+
+// buildShowTablesSQL maps SHOW [FULL] TABLES [FROM|IN db] [LIKE 'pat' |
+// WHERE Table_type =|!=|<>|LIKE|NOT LIKE 'lit'] to a PostgreSQL query.
+//
+// mysqlDB names the MySQL database for the Tables_in_<db> column header;
+// pgSchema is the PostgreSQL schema to filter on. The FROM/IN name (when
+// present) takes over the header, matching MySQL. The handler resolves
+// FROM/IN names, which may be cluster databases, into pgSchema before
+// calling. All client-supplied values are passed as bind parameters; the
+// header alias is sanitized.
+func buildShowTablesSQL(sql, mysqlDB, pgSchema string) (string, []interface{}, bool) {
+	trimmed := strings.TrimRight(strings.TrimSpace(sql), ";")
+	if !showTablesPattern.MatchString(trimmed) {
+		return "", nil, false
+	}
+	full := showTablesFullPattern.MatchString(trimmed)
+
+	header := "Tables"
+	if m := showTablesFromPattern.FindStringSubmatch(trimmed); m != nil {
+		header = "Tables_in_" + m[1]
+	} else if mysqlDB != "" {
+		header = "Tables_in_" + mysqlDB
+	} else if pgSchema != "" {
+		header = "Tables_in_" + pgSchema
+	}
+	headerIdent := `"` + sanitizeIdentHeader(header) + `"`
+
+	args := []interface{}{pgSchema}
+	inner := `SELECT c.relname AS ` + headerIdent + `,
+  CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'VIEW' ELSE 'BASE TABLE' END AS "Table_type"
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'v', 'm') AND n.nspname = $1
+  AND ` + systemSchemaExclusionFrag("n.nspname")
+
+	var conds []string
+	if m := showTablesTypeWherePattern.FindStringSubmatch(trimmed); m != nil {
+		args = append(args, m[2])
+		conds = append(conds, `t."Table_type" `+m[1]+` $`+strconv.Itoa(len(args)))
+	} else if m := showTablesLikePattern.FindStringSubmatch(trimmed); m != nil {
+		args = append(args, m[1])
+		conds = append(conds, `t.`+headerIdent+` LIKE $`+strconv.Itoa(len(args)))
+	}
+
+	cols := `t.` + headerIdent
+	if full {
+		cols += `, t."Table_type"`
+	}
+	query := `SELECT ` + cols + ` FROM (` + inner + `) AS t`
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, ` AND `)
+	}
+	query += ` ORDER BY 1`
+	return query, args, true
+}
+
+// IsShowTablesQuery reports whether sql is a SHOW [FULL] TABLES command.
+func IsShowTablesQuery(sql string) bool {
+	return showTablesPattern.MatchString(strings.TrimRight(strings.TrimSpace(sql), ";"))
+}
+
+// ExtractShowTablesFromParam returns the FROM/IN name of a SHOW [FULL]
+// TABLES command, or "" if the command has no FROM/IN clause.
+func ExtractShowTablesFromParam(sql string) string {
+	m := showTablesFromPattern.FindStringSubmatch(strings.TrimRight(strings.TrimSpace(sql), ";"))
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// HandleShowTables executes a resolved SHOW [FULL] TABLES command.
+// mysqlDB is the MySQL database name for the column header; pgSchema is
+// the resolved PostgreSQL schema to filter on ("" = current schema).
+func (se *ShowEmulator) HandleShowTables(ctx context.Context, conn *pgx.Conn, sql, mysqlDB, pgSchema string) (pgx.Rows, error) {
+	if pgSchema == "" {
+		if err := conn.QueryRow(ctx, "SELECT COALESCE(current_schema(), '')").Scan(&pgSchema); err != nil {
+			return nil, fmt.Errorf("failed to resolve current schema: %w", err)
 		}
 	}
 
-	var query string
-	if schemaName != "" {
-		query = fmt.Sprintf(`
-			SELECT table_name AS "Tables_in_%s"
-			FROM information_schema.tables
-			WHERE table_schema = '%s' AND table_type = 'BASE TABLE'
-			ORDER BY table_name
-		`, schemaName, schemaName)
-	} else {
-		query = `
-			SELECT table_name AS "Tables"
-			FROM information_schema.tables
-			WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'
-			ORDER BY table_name
-		`
+	query, args, handled := buildShowTablesSQL(sql, mysqlDB, pgSchema)
+	if !handled {
+		return nil, fmt.Errorf("unsupported SHOW command: %s", sql)
 	}
 
-	return conn.Query(ctx, query)
+	return conn.Query(ctx, query, args...)
+}
+
+// showTableStatusPattern matches SHOW TABLE STATUS (Navicat's metadata
+// table listing; FULL is not valid for this command).
+var showTableStatusPattern = regexp.MustCompile(`(?i)^\s*SHOW\s+TABLE\s+STATUS\b`)
+
+// IsShowTableStatusQuery reports whether sql is a SHOW TABLE STATUS command.
+func IsShowTableStatusQuery(sql string) bool {
+	return showTableStatusPattern.MatchString(strings.TrimRight(strings.TrimSpace(sql), ";"))
+}
+
+// buildShowTableStatusSQL maps SHOW TABLE STATUS [FROM|IN schema] [LIKE 'pat']
+// to a PostgreSQL query with MySQL's 18-column SHOW TABLE STATUS shape.
+// pgSchema filters the listing; the handler resolves FROM/IN names (which
+// may be cluster databases) before we get here.
+func buildShowTableStatusSQL(sql, pgSchema string) (string, []interface{}, bool) {
+	trimmed := strings.TrimRight(strings.TrimSpace(sql), ";")
+	if !showTableStatusPattern.MatchString(trimmed) {
+		return "", nil, false
+	}
+
+	if m := showTablesFromPattern.FindStringSubmatch(trimmed); m != nil {
+		pgSchema = m[1]
+	}
+
+	args := []interface{}{pgSchema}
+	query := `SELECT
+  c.relname AS "Name",
+  CASE c.relkind WHEN 'v' THEN NULL WHEN 'm' THEN NULL ELSE 'InnoDB' END AS "Engine",
+  CASE c.relkind WHEN 'v' THEN NULL WHEN 'm' THEN NULL ELSE 10 END AS "Version",
+  CASE c.relkind WHEN 'v' THEN NULL WHEN 'm' THEN NULL ELSE 'Dynamic' END AS "Row_format",
+  CASE c.relkind WHEN 'v' THEN NULL::bigint WHEN 'm' THEN NULL::bigint ELSE c.reltuples::bigint END AS "Rows",
+  CASE WHEN c.relkind IN ('v', 'm') THEN NULL::bigint WHEN c.reltuples > 0 THEN (pg_total_relation_size(c.oid) / c.reltuples)::bigint ELSE NULL::bigint END AS "Avg_row_length",
+  CASE c.relkind WHEN 'v' THEN NULL::bigint WHEN 'm' THEN NULL::bigint ELSE pg_relation_size(c.oid)::bigint END AS "Data_length",
+  NULL::bigint AS "Max_data_length",
+  CASE WHEN c.relkind IN ('v', 'm') THEN NULL::bigint ELSE (pg_total_relation_size(c.oid) - pg_relation_size(c.oid))::bigint END AS "Index_length",
+  NULL::bigint AS "Data_free",
+  NULL::bigint AS "Auto_increment",
+  NULL::timestamp AS "Create_time",
+  NULL::timestamp AS "Update_time",
+  NULL::timestamp AS "Check_time",
+  CASE c.relkind WHEN 'v' THEN NULL WHEN 'm' THEN NULL ELSE 'utf8mb4_general_ci' END AS "Collation",
+  NULL AS "Checksum",
+  '' AS "Create_options",
+  obj_description(c.oid) AS "Comment"
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'v', 'm')
+  AND ` + systemSchemaExclusionFrag("n.nspname") + `
+  AND n.nspname = $1`
+
+	if m := showTablesLikePattern.FindStringSubmatch(trimmed); m != nil {
+		args = append(args, m[1])
+		query += "\n  AND c.relname LIKE $2"
+	}
+	query += "\nORDER BY c.relname"
+
+	return query, args, true
+}
+
+// HandleShowTableStatus executes a resolved SHOW TABLE STATUS command.
+func (se *ShowEmulator) HandleShowTableStatus(ctx context.Context, conn *pgx.Conn, sql string) (pgx.Rows, error) {
+	var pgSchema string
+	if err := conn.QueryRow(ctx, "SELECT COALESCE(current_schema(), '')").Scan(&pgSchema); err != nil {
+		return nil, fmt.Errorf("failed to resolve current schema: %w", err)
+	}
+
+	query, args, handled := buildShowTableStatusSQL(sql, pgSchema)
+	if !handled {
+		return nil, fmt.Errorf("unsupported SHOW command: %s", sql)
+	}
+
+	return conn.Query(ctx, query, args...)
 }
 
 func (se *ShowEmulator) showColumns(ctx context.Context, conn *pgx.Conn, sql string) (pgx.Rows, error) {
@@ -221,6 +378,7 @@ func (se *ShowEmulator) showColumns(ctx context.Context, conn *pgx.Conn, sql str
 					WHEN data_type = 'text' THEN 'text'
 					WHEN data_type = 'boolean' THEN 'tinyint(1)'
 					WHEN data_type = 'numeric' THEN 'decimal(' || COALESCE(numeric_precision::text, '10') || ',' || COALESCE(numeric_scale::text, '0') || ')'
+					WHEN data_type = 'bytea' THEN 'blob'
 					ELSE data_type
 				END AS "Type",
 				CASE WHEN is_nullable = 'YES' THEN 'YES' ELSE 'NO' END AS "Null",
@@ -248,7 +406,7 @@ func (se *ShowEmulator) describe(ctx context.Context, conn *pgx.Conn, sql string
 	query := fmt.Sprintf(`
 		SELECT
 			column_name AS "Field",
-			data_type AS "Type",
+			CASE WHEN data_type = 'bytea' THEN 'blob' ELSE data_type END AS "Type",
 			is_nullable AS "Null",
 			column_default AS "Default",
 			CASE
@@ -505,7 +663,7 @@ func (se *ShowEmulator) HandleUseCommand(ctx context.Context, conn *pgx.Conn, sq
 
 	dbName := strings.Trim(parts[1], "`\"';")
 
-	_, err := conn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", dbName))
+	_, err := conn.Exec(ctx, BuildUseSearchPathSQL(dbName))
 	return err
 }
 

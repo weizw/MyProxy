@@ -85,17 +85,51 @@ func (h *Handler) NewConnection(conn net.Conn) (server.Handler, error) {
 }
 
 type ConnectionHandler struct {
-	handler        *Handler
-	session        *session.Session
-	conn           net.Conn
-	pgConn         *pgx.Conn
-	searchPathSet  bool // true after SET search_path has been executed
+	handler       *Handler
+	session       *session.Session
+	conn          net.Conn
+	pgConn        *pgx.Conn
+	pgDatabase    string // PG database the session connection is attached to
+	searchPathSet bool   // true after SET search_path has been executed
 }
 
-// ensurePGConn acquires a PostgreSQL connection if not already connected,
-// and applies SET search_path based on the MySQL session's current database.
-// This is the single entry point for all connection acquisition.
+// ensurePGConn acquires the session's PostgreSQL connection and resolves
+// the MySQL session database into a (database, schema) target, switching
+// the connection across cluster databases when the client selected one.
+// This is the single entry point for connection acquisition.
 func (ch *ConnectionHandler) ensurePGConn(ctx context.Context) error {
+	if err := ch.ensureBaseConn(ctx); err != nil {
+		return err
+	}
+
+	if !ch.searchPathSet {
+		database := ch.pgDatabase
+		schema := "public"
+		if name := ch.session.Database; name != "" {
+			if db, sch, ok := ch.resolveDatabaseTarget(ctx, name); ok {
+				database, schema = db, sch
+			} else {
+				// A name recorded at handshake time (go-mysql calls UseDB
+				// without validation) may not exist; fall back instead of
+				// failing every query with "relation <db>.<t> does not exist".
+				ch.handler.logger.Warn("Unknown database in session, falling back to default",
+					zap.String("database", name))
+				ch.session.Database = ""
+			}
+		}
+
+		if err := ch.switchConnectionTo(ctx, database, schema); err != nil {
+			return err
+		}
+		ch.searchPathSet = true
+	}
+
+	return nil
+}
+
+// ensureBaseConn acquires the session's connection on the configured
+// database if none is held yet.
+func (ch *ConnectionHandler) ensureBaseConn(ctx context.Context) error {
 	if ch.pgConn == nil {
 		conn, err := ch.handler.pgPool.AcquireForSession(ctx, ch.session.ID)
 		if err != nil {
@@ -105,42 +139,85 @@ func (ch *ConnectionHandler) ensurePGConn(ctx context.Context) error {
 		}
 		ch.pgConn = conn
 		ch.session.SetPGConn(conn)
+		ch.pgDatabase = ch.handler.pgPool.DefaultDatabase()
 		ch.searchPathSet = false
 	}
-
-	// Apply search_path if not yet set for this connection
-	if !ch.searchPathSet {
-		dbName := ch.session.Database
-		if dbName == "" {
-			// Default: use "public" schema when client didn't specify a database
-			dbName = "public"
-		}
-		// Include public as fallback so tables in public schema are always accessible
-		if _, err := ch.pgConn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", dbName)); err != nil {
-			return fmt.Errorf("failed to set search_path to %s: %w", dbName, err)
-		}
-		ch.searchPathSet = true
-	}
-
 	return nil
 }
 
+// switchConnectionTo attaches the session connection to the requested
+// database (reconnecting when the target differs) and applies the schema
+// search_path. The database must already be a validated name.
+func (ch *ConnectionHandler) switchConnectionTo(ctx context.Context, database, schema string) error {
+	if ch.pgDatabase != database {
+		conn, err := ch.handler.pgPool.AcquireForSessionInDatabase(ctx, ch.session.ID, database)
+		if err != nil {
+			ch.handler.metrics.IncErrors("connection")
+			return err
+		}
+		ch.pgConn = conn
+		ch.session.SetPGConn(conn)
+		ch.pgDatabase = database
+	}
+	// Quoted identifier: an unquoted SET search_path allows SQL injection
+	// from client input and breaks names with spaces or quotes.
+	if _, err := ch.pgConn.Exec(ctx, mapper.BuildUseSearchPathSQL(schema)); err != nil {
+		return fmt.Errorf("failed to set search_path to %s: %w", schema, err)
+	}
+	return nil
+}
+
+// resolveDatabaseTarget maps a MySQL database name to a (database, schema)
+// target: "db.schema" form, a cluster database name (defaults to public),
+// or a schema in the current database. Hidden system schemas/databases are
+// rejected. ok=false means the name does not exist.
+func (ch *ConnectionHandler) resolveDatabaseTarget(ctx context.Context, name string) (database, schema string, ok bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", "", false
+	}
+
+	// "db.schema" needs no catalog lookup.
+	if strings.Contains(name, ".") {
+		return mapper.ResolveDatabaseTargetDecision(name, ch.currentDatabase(), false, false)
+	}
+
+	if mapper.IsHiddenSystemSchema(name) || mapper.IsHiddenPGDatabase(name) {
+		return "", "", false
+	}
+
+	if err := ch.ensureBaseConn(ctx); err != nil {
+		return "", "", false
+	}
+
+	var isDatabase, isSchema bool
+	if err := ch.pgConn.QueryRow(ctx, mapper.BuildTargetKindQuery(), name).Scan(&isDatabase, &isSchema); err != nil {
+		return "", "", false
+	}
+	return mapper.ResolveDatabaseTargetDecision(name, ch.currentDatabase(), isDatabase, isSchema)
+}
+
+// currentDatabase returns the PG database the session connection is
+// attached to.
+func (ch *ConnectionHandler) currentDatabase() string {
+	if ch.pgDatabase != "" {
+		return ch.pgDatabase
+	}
+	return ch.handler.pgPool.DefaultDatabase()
+}
+
+// UseDB records the database selected at handshake time. Validation and
+// connection switching happen lazily on the first query (ensurePGConn).
 func (ch *ConnectionHandler) UseDB(dbName string) error {
+	// Defensive: go-mysql calls UseDB at handshake (never in a
+	// transaction), but the API contract keeps MySQL's rule that the
+	// database cannot change mid-transaction.
 	if ch.session.InTransaction {
 		return mysql.NewError(mysql.ER_UNKNOWN_ERROR, "cannot change database while transaction is active")
 	}
 
 	ch.session.Database = dbName
-	ch.searchPathSet = false // force re-apply on next query
-
-	if ch.pgConn != nil {
-		ctx := context.Background()
-		if _, err := ch.pgConn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", dbName)); err != nil {
-			return err
-		}
-		ch.searchPathSet = true
-	}
-
+	ch.searchPathSet = false // re-resolve on next query
 	return nil
 }
 
@@ -158,6 +235,21 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 		return nil, err
 	}
 
+	// SHOW [FULL] TABLES and SHOW TABLE STATUS take a dedicated path: their
+	// FROM/IN name may refer to another cluster database, which must be
+	// resolved (and connected to) before the generic SHOW dispatcher runs.
+	if mapper.IsShowTablesQuery(query) || mapper.IsShowTableStatusQuery(query) {
+		return ch.handleShowTablesCommand(ctx, query, startTime)
+	}
+
+	// MySQL clients qualify table references with the current database
+	// (SELECT * FROM `db`.`table`); in the PG mapping the tables live on
+	// the connection's schema search_path and the qualifier would be read
+	// as a nonexistent PG schema. Strip qualifiers naming the session
+	// database. (The SHOW TABLES path above is unaffected: its FROM
+	// carries a database name, never the db.table form.)
+	query = mapper.StripCurrentDatabasePrefix(query, ch.session.Database)
+
 	if ch.handler.rewriter.IsShowStatement(query) {
 		return ch.handleShowCommand(ctx, query)
 	}
@@ -170,9 +262,24 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 		return ch.handleUseCommand(ctx, query)
 	}
 
+	// Handle SELECT DATABASE() / SELECT SCHEMA(): answer from session state.
+	// Forwarding lets PostgreSQL's MySQL-compat layer answer with its own
+	// default ("def" on Vastbase), which GUI clients then adopt as the
+	// current database.
+	if _, _, ok := mapper.ParseSelectDatabaseQuery(query); ok {
+		return ch.handleSelectDatabase(ctx, query, startTime)
+	}
+
 	// Handle CREATE DATABASE / DROP DATABASE → CREATE SCHEMA / DROP SCHEMA
 	if isDatabaseStatement(query) {
 		return ch.handleDatabaseCommand(ctx, query, startTime)
+	}
+
+	// Emulate MySQL-only information_schema tables (ENGINES, TABLES, ...)
+	// queried directly by GUI clients such as Navicat: PostgreSQL lacks these
+	// relations and would surface the error to the client as 1146.
+	if mapper.IsInformationSchemaQuery(query) {
+		return ch.handleInformationSchemaCommand(ctx, query, startTime)
 	}
 
 	// Handle SELECT @@global.xxx / SELECT @@xxx variable queries
@@ -505,6 +612,10 @@ func (ch *ConnectionHandler) HandleStmtPrepare(query string) (int, int, interfac
 		return 0, 0, nil, err
 	}
 
+	// Strip `<current-db>.` qualifiers (see HandleQuery): prepared
+	// statements carry the same MySQL db.table form.
+	rewrittenSQL = mapper.StripCurrentDatabasePrefix(rewrittenSQL, ch.session.Database)
+
 	stmtID := uint32(ch.session.GetPreparedStatementCount() + 1)
 
 	// Determine column count by detecting query type
@@ -553,6 +664,19 @@ func (ch *ConnectionHandler) HandleStmtExecute(data interface{}, query string, a
 
 	if err := ch.ensurePGConn(ctx); err != nil {
 		return nil, err
+	}
+
+	// Emulate information_schema queries prepared by clients (see
+	// pkg/mapper/infoschema.go): prepared metadata queries must not reach
+	// PostgreSQL either.
+	if mapper.IsInformationSchemaQuery(stmt.OriginalSQL) {
+		return ch.handleInformationSchemaCommand(ctx, stmt.OriginalSQL, time.Now())
+	}
+
+	// Prepared SELECT DATABASE()/SCHEMA() is answered from session state
+	// (see HandleQuery for the text-protocol path).
+	if _, _, ok := mapper.ParseSelectDatabaseQuery(stmt.OriginalSQL); ok {
+		return ch.handleSelectDatabase(ctx, stmt.OriginalSQL, time.Now())
 	}
 
 	// Check if this is a DML statement that doesn't return rows
@@ -690,7 +814,7 @@ func (ch *ConnectionHandler) HandleOtherCommand(cmd byte, data []byte) error {
 	case mysql.COM_PING:
 		return nil
 	case mysql.COM_INIT_DB:
-		return ch.UseDB(string(data))
+		return ch.switchDatabase(context.Background(), string(data))
 	case mysql.COM_QUIT:
 		return ch.Close()
 	case mysql.COM_BINLOG_DUMP:
@@ -927,6 +1051,7 @@ func (ch *ConnectionHandler) buildMySQLResult(rows pgx.Rows, binary bool) (*mysq
 
 	// Map PostgreSQL OIDs to MySQL types
 	// Key OIDs:
+	// 17 = BYTEA (MySQL BINARY/VARBINARY/BLOB)
 	// 1700 = NUMERIC/DECIMAL
 	// 1114 = TIMESTAMP, 1184 = TIMESTAMPTZ
 	// 1082 = DATE
@@ -937,6 +1062,16 @@ func (ch *ConnectionHandler) buildMySQLResult(rows pgx.Rows, binary bool) (*mysq
 
 		// Override field types based on PostgreSQL OID
 		switch fd.DataTypeOID {
+		case 17: // BYTEA
+			// CRITICAL FIX: BuildSimpleTextResultset infers []byte as
+			// MYSQL_TYPE_VAR_STRING with charset 33 (UTF-8), so raw binary
+			// values (e.g. a BINARY(16) UUID stored as bytea) reach GUI
+			// clients as UTF-8 mojibake. Real MySQL serves BINARY/BLOB
+			// columns with binary charset 63; clients then render hex.
+			resultset.Fields[i].Type = mysql.MYSQL_TYPE_BLOB
+			resultset.Fields[i].Charset = 63 // binary
+			resultset.Fields[i].Flag |= mysql.BINARY_FLAG
+
 		case 1700: // NUMERIC/DECIMAL
 			// BuildSimpleTextResultset inferred this as MYSQL_TYPE_VAR_STRING (from string value)
 			// But MySQL clients expect MYSQL_TYPE_NEWDECIMAL for decimal columns
@@ -1011,6 +1146,129 @@ func (ch *ConnectionHandler) handleShowCommand(ctx context.Context, query string
 
 	// Use Text Protocol for SHOW commands
 	return ch.buildMySQLResult(rows, false)
+}
+
+// handleShowTablesCommand executes SHOW [FULL] TABLES / SHOW TABLE STATUS,
+// resolving a FROM/IN name that may refer to another cluster database.
+// Cross-database listings run on a temporary connection so the session's
+// own connection and search_path stay untouched (MySQL semantics: SHOW
+// TABLES FROM x does not switch the current database).
+func (ch *ConnectionHandler) handleShowTablesCommand(ctx context.Context, query string, startTime time.Time) (*mysql.Result, error) {
+	conn := ch.pgConn
+	mysqlDB := ch.session.Database
+	pgSchema := ""
+
+	if from := mapper.ExtractShowTablesFromParam(query); from != "" {
+		db, schema, ok := ch.resolveDatabaseTarget(ctx, from)
+		if !ok {
+			return nil, mysql.NewError(mysql.ER_BAD_DB_ERROR, fmt.Sprintf("Unknown database '%s'", from))
+		}
+		pgSchema = schema
+		if db != ch.pgDatabase {
+			tmp, err := ch.handler.pgPool.ConnectTemporary(ctx, db)
+			if err != nil {
+				return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, err.Error())
+			}
+			defer tmp.Close(ctx)
+			if _, err := tmp.Exec(ctx, mapper.BuildUseSearchPathSQL(schema)); err != nil {
+				return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, err.Error())
+			}
+			conn = tmp
+		}
+	}
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if mapper.IsShowTableStatusQuery(query) {
+		rows, err = ch.handler.showEmulator.HandleShowTableStatus(ctx, conn, query)
+	} else {
+		rows, err = ch.handler.showEmulator.HandleShowTables(ctx, conn, query, mysqlDB, pgSchema)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	// Use Text Protocol, matching SHOW emulation.
+	result, err := ch.buildMySQLResult(rows, false)
+	if err != nil {
+		return nil, err
+	}
+
+	rowCount := int64(0)
+	if result.Resultset != nil {
+		rowCount = int64(len(result.Resultset.RowDatas))
+	}
+	ch.handler.logger.LogQuery(ch.session.ID, ch.session.User, ch.session.ClientAddr,
+		query, time.Since(startTime).Seconds(), rowCount, nil)
+	return result, nil
+}
+
+// handleInformationSchemaCommand emulates MySQL information_schema queries
+// (see pkg/mapper/infoschema.go). The original query is never forwarded to
+// PostgreSQL: MySQL-only relations such as ENGINES do not exist there and
+// would reach the client as error 1146.
+func (ch *ConnectionHandler) handleInformationSchemaCommand(ctx context.Context, query string, startTime time.Time) (*mysql.Result, error) {
+	conn := ch.pgConn
+
+	// The client filters metadata by its MySQL database name (e.g.
+	// TABLE_SCHEMA='td_merchant'), which may denote another cluster
+	// database. Resolve it, rewrite the filter to the PG schema name, and
+	// run cross-database queries on a temporary connection. SCHEMATA is
+	// exempt: it lists cluster databases, pg_database is visible from any
+	// connection, and its filter already carries the database name.
+	if mapper.InfoSchemaTableName(query) != "SCHEMATA" {
+		if v, found := mapper.ExtractInfoSchemaSchemaFilterValue(query); found && v != "" {
+			if db, schema, ok := ch.resolveDatabaseTarget(ctx, v); ok {
+				if rewritten, changed := mapper.NormalizeInfoSchemaSchemaFilter(query, schema); changed {
+					query = rewritten
+				}
+				if db != ch.pgDatabase {
+					tmp, err := ch.handler.pgPool.ConnectTemporary(ctx, db)
+					if err != nil {
+						return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, err.Error())
+					}
+					defer tmp.Close(ctx)
+					if _, err := tmp.Exec(ctx, mapper.BuildUseSearchPathSQL(schema)); err != nil {
+						return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, err.Error())
+					}
+					conn = tmp
+				}
+			}
+			// Unresolvable names keep the query as-is: the emulation returns
+			// an empty/filtered result rather than erroring.
+		}
+	}
+
+	rows, handled, err := ch.handler.showEmulator.HandleInformationSchemaQuery(ctx, conn, query)
+	if err != nil {
+		ch.handler.metrics.IncErrors("information_schema")
+		ch.handler.logger.LogError(ch.session.ID, ch.session.User, ch.session.ClientAddr, "information_schema", err)
+		return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, err.Error())
+	}
+	if !handled {
+		// Unreachable when called behind IsInformationSchemaQuery; guard anyway.
+		return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, "unsupported information_schema query")
+	}
+	defer rows.Close()
+
+	// Use Text Protocol, matching SHOW emulation.
+	result, err := ch.buildMySQLResult(rows, false)
+	if err != nil {
+		return nil, err
+	}
+
+	rowCount := int64(0)
+	if result.Resultset != nil {
+		// Use RowDatas length, not Values, because BuildSimpleResultset
+		// doesn't populate Values.
+		rowCount = int64(len(result.Resultset.RowDatas))
+	}
+	ch.handler.logger.LogQuery(ch.session.ID, ch.session.User, ch.session.ClientAddr,
+		query, time.Since(startTime).Seconds(), rowCount, nil)
+	return result, nil
 }
 
 func (ch *ConnectionHandler) handleSetCommand(ctx context.Context, query string) (*mysql.Result, error) {
@@ -1110,12 +1368,64 @@ func (ch *ConnectionHandler) handleUseCommand(ctx context.Context, query string)
 	}
 	dbName := strings.Trim(parts[1], "`\"';")
 
-	// Reuse UseDB which handles schema resolution and search_path
-	if err := ch.UseDB(dbName); err != nil {
+	if err := ch.switchDatabase(ctx, dbName); err != nil {
 		return nil, err
 	}
 
 	return &mysql.Result{Status: 0}, nil
+}
+
+// switchDatabase implements MySQL USE semantics. The name resolves to a
+// cluster database (defaulting to its public schema), a schema of the
+// current database, or an explicit "db.schema" pair; unknown and internal
+// system names are rejected with MySQL error 1049, like real MySQL.
+func (ch *ConnectionHandler) switchDatabase(ctx context.Context, dbName string) error {
+	if ch.session.InTransaction {
+		return mysql.NewError(mysql.ER_UNKNOWN_ERROR, "cannot change database while transaction is active")
+	}
+
+	database, schema, ok := ch.resolveDatabaseTarget(ctx, dbName)
+	if !ok {
+		return mysql.NewError(mysql.ER_BAD_DB_ERROR, fmt.Sprintf("Unknown database '%s'", dbName))
+	}
+
+	if err := ch.switchConnectionTo(ctx, database, schema); err != nil {
+		return mysql.NewError(mysql.ER_UNKNOWN_ERROR, err.Error())
+	}
+	ch.session.Database = dbName
+	ch.searchPathSet = true
+	return nil
+}
+
+// handleSelectDatabase answers SELECT DATABASE()/SCHEMA() from session
+// state, never forwarding to PostgreSQL: its MySQL-compat layer answers
+// with its own default (e.g. "def" on Vastbase), which GUI clients adopt
+// as the current database.
+func (ch *ConnectionHandler) handleSelectDatabase(ctx context.Context, query string, startTime time.Time) (*mysql.Result, error) {
+	fn, alias, _ := mapper.ParseSelectDatabaseQuery(query)
+
+	value := ch.session.Database
+	if value == "" {
+		var pgSchema string
+		if err := ch.pgConn.QueryRow(ctx, "SELECT COALESCE(current_schema(), '')").Scan(&pgSchema); err != nil {
+			return nil, mysql.NewError(mysql.ER_UNKNOWN_ERROR, err.Error())
+		}
+		value = pgSchema
+	}
+
+	columnName := alias
+	if columnName == "" {
+		columnName = fn + "()"
+	}
+
+	rs, err := mysql.BuildSimpleResultset([]string{columnName}, [][]interface{}{{value}}, false)
+	if err != nil {
+		return nil, err
+	}
+
+	ch.handler.logger.LogQuery(ch.session.ID, ch.session.User, ch.session.ClientAddr,
+		query, time.Since(startTime).Seconds(), 1, nil)
+	return &mysql.Result{Status: 0, Resultset: rs}, nil
 }
 
 // handleSelectVariable intercepts SELECT @@global.xxx / SELECT @@xxx queries

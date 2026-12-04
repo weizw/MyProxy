@@ -234,6 +234,10 @@ func (m *TypeMapper) MySQLToPostgreSQLString(mysqlType string) string {
 		return "TEXT"
 	case "BLOB", "MEDIUMBLOB", "LONGBLOB":
 		return "BYTEA"
+	case "BINARY", "VARBINARY":
+		// PostgreSQL bytea has no length modifier; the MySQL length (e.g.
+		// BINARY(16) for UUIDs) is dropped.
+		return "BYTEA"
 	case "JSON":
 		return "JSONB"
 	case "ENUM":
