@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"MyProxy/internal/config"
 	"MyProxy/internal/pool"
+	mapper "MyProxy/pkg/mapper"
 	"MyProxy/pkg/observability"
 	my "MyProxy/pkg/protocol/mysql"
 	"MyProxy/pkg/replication"
@@ -21,6 +23,7 @@ import (
 	"MyProxy/pkg/session"
 	"MyProxy/pkg/sqlrewrite"
 
+	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/server"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
@@ -154,6 +157,29 @@ func main() {
 	handler := my.NewHandler(pgPool, sessionMgr, rewriter, metrics, logger, cfg.SQLRewrite.DebugSQL, replServer)
 	authUser, authPassword := frontendAuthCredentials(cfg)
 
+	// Advertise the configured MySQL version in the handshake packet.
+	// go-mysql's default server hardcodes "8.0.11", but the emulation layer
+	// is MySQL 5.7-shaped, and an 8.0 identity induces 8.0-specific client
+	// behavior (Connector/J, mysqldump). mysql_native_password keeps old
+	// drivers connecting; TLS is not offered (generate certs and pass a
+	// tlsConfig here to enable it).
+	mysqlServer := server.NewServer(
+		cfg.Server.MySQLVersion,
+		gomysql.DEFAULT_COLLATION_ID,
+		gomysql.AUTH_NATIVE_PASSWORD,
+		nil,
+		nil,
+	)
+
+	// Keep @@version consistent with the handshake version: answering with
+	// the PostgreSQL version string would confuse clients that parse it.
+	mapper.SetInternalVar("version", cfg.Server.MySQLVersion)
+
+	logger.Info("MySQL protocol identity",
+		zap.String("mysql_version", cfg.Server.MySQLVersion),
+		zap.String("auth_method", gomysql.AUTH_NATIVE_PASSWORD),
+	)
+
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 
 	go func() {
@@ -207,9 +233,18 @@ func main() {
 					return
 				}
 
-				mysqlConn, err := server.NewConn(c, authUser, authPassword, connHandler)
+					mysqlConn, err := mysqlServer.NewConn(c, authUser, authPassword, connHandler)
 				if err != nil {
-					logger.Error("Failed to create MySQL connection", zap.Error(err))
+					// A client that vanishes mid-handshake (TCP health probes,
+					// port scanners, LB checks) surfaces as an EOF here. Real
+					// MySQL logs those at note level; keep them at Debug so
+					// operational logs stay clean. Genuine handshake/auth
+					// failures still log at Error.
+					if strings.Contains(err.Error(), "EOF") {
+						logger.Debug("Client disconnected during handshake", zap.Error(err))
+					} else {
+						logger.Error("Failed to create MySQL connection", zap.Error(err))
+					}
 					return
 				}
 

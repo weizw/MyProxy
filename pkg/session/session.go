@@ -31,6 +31,13 @@ type Session struct {
 	// Track tables with AUTO_INCREMENT: map[tableName]columnName
 	autoIncrementTables map[string]string
 
+	// pgSchema is the PostgreSQL schema the session connection's search_path
+	// points at (set by the handler when it applies search_path). In
+	// multi-database mode the MySQL database name (e.g. "nacos") maps to a
+	// PG database whose schema is "public", so the schema cache must key on
+	// pgSchema, NOT on Database.
+	pgSchema string
+
 	pgConn *pgx.Conn
 	mu     sync.RWMutex
 }
@@ -319,11 +326,36 @@ func (s *Session) MarkTableHasAutoIncrement(tableName, columnName string) {
 	s.autoIncrementTables[tableName] = columnName
 }
 
+// SetPGSchema records the PostgreSQL schema the session connection's
+// search_path currently points at. Called by the connection handler
+// whenever it applies a search_path.
+func (s *Session) SetPGSchema(schemaName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pgSchema = schemaName
+}
+
+// CacheSchemaName returns the PostgreSQL schema the schema cache must key
+// on: the live search_path schema when known (multi-database mode maps a
+// MySQL database to a PG database, e.g. nacos → schema public), falling
+// back to the MySQL database name for legacy single-database deployments
+// (where clients connect with database=public).
+func (s *Session) CacheSchemaName() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.pgSchema != "" {
+		return s.pgSchema
+	}
+	return s.Database
+}
+
 // GetAutoIncrementColumn returns the AUTO_INCREMENT column name for a table, or empty string if none
 // Uses the global schema cache shared across all sessions for better performance
 func (s *Session) GetAutoIncrementColumn(tableName string) string {
-	// Use global cache with database.table format
-	return schema.GetGlobalCache().GetAutoIncrementColumn(s.pgConn, s.Database, tableName)
+	// Use global cache with schema.table format. Keyed on the PostgreSQL
+	// schema (see CacheSchemaName): in multi-database mode the MySQL
+	// database name denotes a PG database, not a schema.
+	return schema.GetGlobalCache().GetAutoIncrementColumn(s.pgConn, s.CacheSchemaName(), tableName)
 }
 
 // queryAutoIncrementColumn queries PostgreSQL system tables to find auto-increment column

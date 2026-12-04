@@ -22,6 +22,7 @@ type Config struct {
 type ServerConfig struct {
 	Host           string        `yaml:"host"`
 	Port           int           `yaml:"port"`
+	MySQLVersion   string        `yaml:"mysql_version"`
 	MaxConnections int           `yaml:"max_connections"`
 	MaxPacketSize  int64         `yaml:"max_packet_size"`
 	ReadTimeout    time.Duration `yaml:"read_timeout"`
@@ -95,6 +96,7 @@ func DefaultConfig() *Config {
 		Server: ServerConfig{
 			Host:           "0.0.0.0",
 			Port:           3306,
+			MySQLVersion:   "5.7.42",
 			MaxConnections: 1000,
 			MaxPacketSize:  16777216,
 			ReadTimeout:    30 * time.Second,
@@ -186,6 +188,10 @@ func (c *Config) Validate() error {
 
 	if c.Server.MaxConnections < 1 {
 		return fmt.Errorf("max_connections must be at least 1")
+	}
+
+	if c.Server.MySQLVersion == "" {
+		return fmt.Errorf("mysql_version is required")
 	}
 
 	if c.Server.MaxPacketSize < 1024 {

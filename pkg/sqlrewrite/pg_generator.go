@@ -806,24 +806,40 @@ func (g *PGGenerator) matchCharsetPrefix(s string) int {
 	return 0
 }
 
-// convertAutoIncrement converts MySQL AUTO_INCREMENT to PostgreSQL SERIAL
-// MySQL: INT AUTO_INCREMENT PRIMARY KEY
-// PostgreSQL: SERIAL PRIMARY KEY
+// autoIncrColumnPattern matches a MySQL self-increment column definition:
+// TYPE [UNSIGNED] [NOT NULL|NULL] AUTO_INCREMENT. Modifiers may sit between
+// the type and AUTO_INCREMENT (the nacos schema uses exactly
+// `id bigint NOT NULL AUTO_INCREMENT`), which the previous
+// adjacent-substring replacement missed — leaving the AUTO_INCREMENT
+// keyword in the output, a PostgreSQL syntax error.
+var autoIncrColumnPattern = regexp.MustCompile(`(?i)\b(TINYINT|SMALLINT|INT|INTEGER|BIGINT)\b((?:\s+(?:UNSIGNED|NOT\s+NULL|NULL|ZEROFILL|SIGNED))*)\s+AUTO_INCREMENT\b`)
+
+// convertAutoIncrement converts MySQL AUTO_INCREMENT columns to PostgreSQL
+// SERIAL-family types so INSERTs omitting the column work.
+// MySQL: INT NOT NULL AUTO_INCREMENT → PostgreSQL: SERIAL NOT NULL
 func (g *PGGenerator) convertAutoIncrement(sql string) string {
-	result := sql
+	return autoIncrColumnPattern.ReplaceAllStringFunc(sql, func(m string) string {
+		sub := autoIncrColumnPattern.FindStringSubmatch(m)
+		if sub == nil {
+			return m
+		}
 
-	// First handle INT/BIGINT/SMALLINT AUTO_INCREMENT PRIMARY (covers "PRIMARY KEY" and "PRIMARY")
-	// This catches patterns like: INT AUTO_INCREMENT PRIMARY KEY or INT AUTO_INCREMENT PRIMARY
-	result = strings.ReplaceAll(result, "INT AUTO_INCREMENT PRIMARY", "SERIAL PRIMARY")
-	result = strings.ReplaceAll(result, "BIGINT AUTO_INCREMENT PRIMARY", "BIGSERIAL PRIMARY")
-	result = strings.ReplaceAll(result, "SMALLINT AUTO_INCREMENT PRIMARY", "SMALLSERIAL PRIMARY")
+		serial := "SERIAL"
+		switch strings.ToUpper(sub[1]) {
+		case "BIGINT":
+			serial = "BIGSERIAL"
+		case "TINYINT", "SMALLINT":
+			serial = "SMALLSERIAL"
+		}
 
-	// Then handle remaining INT AUTO_INCREMENT (without PRIMARY)
-	result = strings.ReplaceAll(result, "INT AUTO_INCREMENT", "SERIAL")
-	result = strings.ReplaceAll(result, "BIGINT AUTO_INCREMENT", "BIGSERIAL")
-	result = strings.ReplaceAll(result, "SMALLINT AUTO_INCREMENT", "SMALLSERIAL")
-
-	return result
+		// SERIAL types are implicitly NOT NULL; keep the explicit modifier
+		// when the client wrote it, drop UNSIGNED/ZEROFILL (already handled
+		// at AST level, dropped here as a fallback).
+		if strings.Contains(strings.ToUpper(sub[2]), "NOT") {
+			return serial + " NOT NULL"
+		}
+		return serial
+	})
 }
 
 // convertInsertNullToDefault converts NULL to DEFAULT in INSERT VALUES clauses

@@ -124,6 +124,9 @@ var mysqlToPostgresVars = map[string]VarMapping{
 	"wait_timeout": {
 		PGVar: "idle_in_transaction_session_timeout",
 		Scope: ScopeGlobal,
+		// Reads return a MySQL-style second count (JDBC parses it as a
+		// long; the PG setting would report e.g. "0ms").
+		StaticValue: "28800",
 		Transform: func(v string) string {
 			// MySQL wait_timeout is in seconds, PG idle_in_transaction_session_timeout is in ms
 			return v + "000"
@@ -231,9 +234,39 @@ var mysqlToPostgresVars = map[string]VarMapping{
 
 	// Misc
 	"max_allowed_packet": {Scope: ScopeInternal, NoOp: true, StaticValue: "67108864"},
-	"net_write_timeout":  {Scope: ScopeInternal, NoOp: true},
-	"net_read_timeout":   {Scope: ScopeInternal, NoOp: true},
-	"interactive_timeout": {Scope: ScopeInternal, NoOp: true},
+	"net_write_timeout":  {Scope: ScopeInternal, NoOp: true, StaticValue: "60"},
+	"net_read_timeout":   {Scope: ScopeInternal, NoOp: true, StaticValue: "30"},
+	"interactive_timeout": {Scope: ScopeInternal, NoOp: true, StaticValue: "28800"},
+
+	// Connector handshake variables (mysql-connector-java SELECTs all of
+	// these on connect; an unresolved one previously forwarded the query
+	// to PostgreSQL, which failed with 42P01 on the @@session. qualifier
+	// and broke every JDBC connection in a retry loop).
+	"auto_increment_increment": {Scope: ScopeInternal, StaticValue: "1"},
+	"init_connect":             {Scope: ScopeInternal, NoOp: true},
+	"license":                   {Scope: ScopeInternal, StaticValue: "GPL"},
+	"lower_case_table_names":    {Scope: ScopeInternal, StaticValue: "1"},
+	"performance_schema":       {Scope: ScopeInternal, StaticValue: "0"},
+	"system_time_zone":          {Scope: ScopeInternal, StaticValue: "UTC"},
+	"time_zone":                 {Scope: ScopeInternal, StaticValue: "SYSTEM"},
+	"transaction_isolation": {
+		PGVar: "transaction_isolation",
+		Scope: ScopeSession,
+		// PG reports "read committed"; MySQL/JDBC expects "READ-COMMITTED".
+		Reverse: func(v string) string {
+			return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(v), " ", "-"))
+		},
+	},
+	"transaction_read_only": {
+		PGVar: "transaction_read_only",
+		Scope: ScopeSession,
+		Reverse: func(v string) string {
+			if strings.EqualFold(strings.TrimSpace(v), "on") {
+				return "1"
+			}
+			return "0"
+		},
+	},
 }
 
 // mysqlStatusVars maps MySQL SHOW GLOBAL STATUS variable names to PostgreSQL queries

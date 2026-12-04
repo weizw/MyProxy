@@ -164,6 +164,9 @@ func (ch *ConnectionHandler) switchConnectionTo(ctx context.Context, database, s
 	if _, err := ch.pgConn.Exec(ctx, mapper.BuildUseSearchPathSQL(schema)); err != nil {
 		return fmt.Errorf("failed to set search_path to %s: %w", schema, err)
 	}
+	// The schema cache keys on the real PG schema (not the MySQL database
+	// name), so the session must know it for auto-increment detection.
+	ch.session.SetPGSchema(schema)
 	return nil
 }
 
@@ -493,7 +496,7 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 				tableName := extractCreateTableName(query)
 
 				// Invalidate cache for the new table (it will be refreshed on first INSERT)
-				schema.GetGlobalCache().InvalidateTable(ch.session.Database, tableName)
+				schema.GetGlobalCache().InvalidateTable(ch.session.CacheSchemaName(), tableName)
 
 				// Also mark in session for backward compatibility
 				columnName := extractAutoIncrementColumn(query)
@@ -504,13 +507,13 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 				// ALTER TABLE may change AUTO_INCREMENT columns
 				tableName := extractAlterTableName(query)
 				if tableName != "" {
-					schema.GetGlobalCache().InvalidateTable(ch.session.Database, tableName)
+					schema.GetGlobalCache().InvalidateTable(ch.session.CacheSchemaName(), tableName)
 				}
 			} else if strings.HasPrefix(upperQuery, "DROP TABLE") {
 				// DROP TABLE removes the table
 				tableName := extractDropTableName(query)
 				if tableName != "" {
-					schema.GetGlobalCache().InvalidateTable(ch.session.Database, tableName)
+					schema.GetGlobalCache().InvalidateTable(ch.session.CacheSchemaName(), tableName)
 				}
 			}
 		}
@@ -1430,9 +1433,16 @@ func (ch *ConnectionHandler) handleSelectDatabase(ctx context.Context, query str
 
 // handleSelectVariable intercepts SELECT @@global.xxx / SELECT @@xxx queries
 // and returns the mapped PostgreSQL value via the variable mapping table.
-// Uses AST parsing to accurately extract variable name and scope.
+// Multi-variable connector handshake queries (SELECT @@a AS x, @@b AS y, ...)
+// are answered from the mapping table up front: forwarding them to
+// PostgreSQL fails with 42P01 (the @@session. qualifier parses as a table
+// reference) and breaks every JDBC connection.
 // Returns (result, true) if handled, (nil, false) if not a variable query.
 func (ch *ConnectionHandler) handleSelectVariable(ctx context.Context, query string) (*mysql.Result, bool) {
+	if items := mapper.ParseSelectVariableList(query); len(items) > 0 {
+		return ch.answerSelectVariables(ctx, items)
+	}
+
 	varInfo := ch.handler.stmtParser.ParseSelectVariable(query)
 	if varInfo == nil {
 		return nil, false
@@ -1459,6 +1469,38 @@ func (ch *ConnectionHandler) handleSelectVariable(ctx context.Context, query str
 		[][]interface{}{{value}},
 		false,
 	)
+	if err != nil {
+		return nil, false
+	}
+
+	return &mysql.Result{Status: 0, Resultset: rs}, true
+}
+
+// answerSelectVariables answers a multi-variable handshake query
+// (SELECT @@a AS x, @@b AS y, ...) with one row from the variable mapping
+// table. Unmapped variables answer "" so connectors degrade gracefully
+// instead of failing the connection.
+func (ch *ConnectionHandler) answerSelectVariables(ctx context.Context, items []mapper.SelectVariableItem) (*mysql.Result, bool) {
+	names := make([]string, len(items))
+	values := make([]interface{}, len(items))
+	for i, it := range items {
+		names[i] = it.Alias
+		if names[i] == "" {
+			names[i] = "@@" + it.Name
+		}
+		value, found, err := mapper.GetMySQLVarValue(ctx, ch.pgConn, it.Name)
+		switch {
+		case err != nil:
+			ch.handler.logger.Warn("SELECT @@variable failed",
+				zap.String("var", it.Name), zap.Error(err))
+			value = ""
+		case !found:
+			value = ""
+		}
+		values[i] = value
+	}
+
+	rs, err := mysql.BuildSimpleResultset(names, [][]interface{}{values}, false)
 	if err != nil {
 		return nil, false
 	}
