@@ -199,6 +199,9 @@ func (g *PGGenerator) PostProcess(sql string) string {
 	// to PostgreSQL bytea equivalents.
 	sql = g.convertBinaryLiterals(sql)
 
+	// Convert MySQL DELETE ... LIMIT n to a bounded PostgreSQL delete.
+	sql = g.convertDeleteLimit(sql)
+
 	// Fix PostgreSQL special keywords that should not have parentheses
 	sql = strings.ReplaceAll(sql, "CURRENT_TIMESTAMP()", "CURRENT_TIMESTAMP")
 	sql = strings.ReplaceAll(sql, "CURRENT_DATE()", "CURRENT_DATE")
@@ -1388,6 +1391,52 @@ func (g *PGGenerator) convertTypes(sql string) string {
 
 // binaryTypeLenPattern matches BINARY(N) / VARBINARY(N) type declarations.
 var binaryTypeLenPattern = regexp.MustCompile(`(?i)\b(?:VAR)?BINARY\s*\(\s*\d+\s*\)`)
+
+// deleteLimitIdent matches a (possibly schema-qualified) table reference
+// in double quotes, backticks, or bare form.
+const deleteLimitIdent = `(?:"[^"]+"|` + "`" + `[^` + "`" + `]+` + "`" + `|[A-Za-z0-9_$]+)(?:\s*\.\s*(?:"[^"]+"|` + "`" + `[^` + "`" + `]+` + "`" + `|[A-Za-z0-9_$]+))?`
+
+// deleteLimitWherePattern matches `DELETE FROM <t> WHERE <cond> LIMIT n`.
+// The (?s) flag lets <cond> span newlines; the $ anchor plus the cond
+// LIMIT-guard below reject nested subquery LIMITs.
+var deleteLimitWherePattern = regexp.MustCompile(`(?is)^(\s*DELETE\s+FROM\s+)(` + deleteLimitIdent + `)(\s+WHERE\s+)(.*?)(\s+LIMIT\s+(\d+)\s*;?\s*)$`)
+
+// deleteLimitNoWherePattern matches `DELETE FROM <t> LIMIT n`.
+var deleteLimitNoWherePattern = regexp.MustCompile(`(?is)^(\s*DELETE\s+FROM\s+)(` + deleteLimitIdent + `)(\s+LIMIT\s+(\d+)\s*;?\s*)$`)
+
+// convertDeleteLimit rewrites MySQL's DELETE ... LIMIT n to a bounded
+// PostgreSQL delete via ctid (the physical row location — no assumption
+// about any key column's name):
+//
+//	DELETE FROM t WHERE cond LIMIT n
+//	  -> DELETE FROM t WHERE ctid IN (SELECT ctid FROM t WHERE cond LIMIT n)
+//	DELETE FROM t LIMIT n
+//	  -> DELETE FROM t WHERE ctid IN (SELECT ctid FROM t LIMIT n)
+//
+// nacos's history-config cleaner issues the WHERE form on a schedule.
+// Statements whose WHERE clause itself contains LIMIT (a subquery) are too
+// risky to rewrite by regex and pass through unchanged.
+func (g *PGGenerator) convertDeleteLimit(sql string) string {
+	trimmed := strings.TrimSpace(sql)
+
+	if m := deleteLimitWherePattern.FindStringSubmatch(trimmed); m != nil {
+		cond := m[4]
+		if strings.Contains(strings.ToUpper(cond), "LIMIT") {
+			return sql
+		}
+		table, n := m[2], m[6]
+		return fmt.Sprintf("%s%s WHERE ctid IN (SELECT ctid FROM %s WHERE %s LIMIT %s)",
+			m[1], table, table, cond, n)
+	}
+
+	if m := deleteLimitNoWherePattern.FindStringSubmatch(trimmed); m != nil {
+		table, n := m[2], m[4]
+		return fmt.Sprintf("%s%s WHERE ctid IN (SELECT ctid FROM %s LIMIT %s)",
+			m[1], table, table, n)
+	}
+
+	return sql
+}
 
 // hexLiteralPattern matches MySQL 0x<hex> binary-string literals (pairs of
 // hex digits only, like MySQL). PostgreSQL parses 0x... as an integer, so

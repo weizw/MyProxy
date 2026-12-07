@@ -66,13 +66,8 @@ func buildUnsupportedPatterns() []UnsupportedPattern {
 			Severity:   "error",
 			Category:   "syntax",
 		},
-		{
-			Name:       "DELETE ... LIMIT",
-			Pattern:    regexp.MustCompile(`(?i)DELETE\s+.*\s+LIMIT\s+\d+`),
-			Suggestion: "Use subquery: DELETE ... WHERE id IN (SELECT id ... LIMIT n)",
-			Severity:   "error",
-			Category:   "syntax",
-		},
+		// NOTE: "DELETE ... LIMIT" is no longer listed — it is rewritten to
+		// a bounded ctid delete by PGGenerator.convertDeleteLimit.
 		{
 			Name:       "STRAIGHT_JOIN",
 			Pattern:    regexp.MustCompile(`(?i)STRAIGHT_JOIN`),
