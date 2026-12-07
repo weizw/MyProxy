@@ -718,9 +718,20 @@ func (ch *ConnectionHandler) HandleStmtExecute(data interface{}, query string, a
 			tableName := extractInsertTableName(stmt.OriginalSQL)
 			autoIncrColumn := ch.session.GetAutoIncrementColumn(tableName)
 
-			if autoIncrColumn != "" && !strings.Contains(strings.ToUpper(stmt.SQL), "RETURNING") {
+			// MySQL semantics: a NULL parameter bound to an AUTO_INCREMENT
+			// column means "generate the value". PostgreSQL takes the
+			// explicit NULL literally and fails with 23502, bypassing the
+			// column's nextval() default. Drop the (column, placeholder)
+			// pair so the default fires.
+			stmtSQL := stmt.SQL
+			if stripped, newArgs, changed := StripAutoIncrementNullParam(stmt.SQL, convertedArgs, autoIncrColumn); changed {
+				stmtSQL = stripped
+				convertedArgs = newArgs
+			}
+
+			if autoIncrColumn != "" && !strings.Contains(strings.ToUpper(stmtSQL), "RETURNING") {
 				// Table has AUTO_INCREMENT, use RETURNING to get the inserted ID
-				returningSQL := stmt.SQL + " RETURNING " + autoIncrColumn
+				returningSQL := stmtSQL + " RETURNING " + autoIncrColumn
 				rows, err := ch.pgConn.Query(ctx, returningSQL, convertedArgs...)
 				if err != nil {
 					errorCode, errorMsg := ch.handler.errorMapper.MapError(err)
@@ -737,7 +748,7 @@ func (ch *ConnectionHandler) HandleStmtExecute(data interface{}, query string, a
 				rowsAffected = 1 // INSERT with RETURNING always affects 1 row if successful
 			} else {
 				// Table doesn't have AUTO_INCREMENT or already has RETURNING, just execute
-				cmdTag, err := ch.pgConn.Exec(ctx, stmt.SQL, convertedArgs...)
+				cmdTag, err := ch.pgConn.Exec(ctx, stmtSQL, convertedArgs...)
 				if err != nil {
 					errorCode, errorMsg := ch.handler.errorMapper.MapError(err)
 					return nil, mysql.NewError(errorCode, errorMsg)
