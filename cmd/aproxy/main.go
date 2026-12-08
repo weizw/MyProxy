@@ -238,6 +238,15 @@ func main() {
 					return
 				}
 
+				// Release this session's resources on every exit path.
+				// Polite clients release via COM_QUIT; clients that vanish
+				// without it (crash, container kill, TCP reset) previously
+				// leaked their dedicated PostgreSQL connection — crash-restart
+				// loops exhaust the server with 53300 "too many clients"
+				// (observed with Azkaban). Close is idempotent, so the
+				// COM_QUIT path firing first is fine.
+				defer connHandler.Close()
+
 					mysqlConn, err := mysqlServer.NewConn(c, authUser, authPassword, connHandler)
 				if err != nil {
 					// A client that vanishes mid-handshake (TCP health probes,

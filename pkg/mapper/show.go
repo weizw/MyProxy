@@ -44,12 +44,30 @@ func (se *ShowEmulator) HandleShowCommand(ctx context.Context, conn *pgx.Conn, s
 		return se.showIndex(ctx, conn, sql)
 	}
 
+	// Connector/J 5.1 runs SHOW COLLATION during connect (buildCollationMapping)
+	// and SHOW CHARACTER SET on charset negotiation; both must answer with
+	// MySQL's column shapes (see show_collation.go).
+	if strings.HasPrefix(upperSQL, "SHOW COLLATION") {
+		return se.showCollation(ctx, conn, sql)
+	}
+
+	if strings.HasPrefix(upperSQL, "SHOW CHARACTER SET") || strings.HasPrefix(upperSQL, "SHOW CHARSET") {
+		return se.showCharset(ctx, conn, sql)
+	}
+
 	if strings.HasPrefix(upperSQL, "SHOW STATUS") {
 		return se.showStatus(ctx, conn)
 	}
 
-	if strings.HasPrefix(upperSQL, "SHOW VARIABLES") {
+	if strings.HasPrefix(upperSQL, "SHOW VARIABLES") ||
+		strings.HasPrefix(upperSQL, "SHOW SESSION VARIABLES") ||
+		strings.HasPrefix(upperSQL, "SHOW LOCAL VARIABLES") {
 		return se.showVariables(ctx, conn, sql)
+	}
+
+	if strings.HasPrefix(upperSQL, "SHOW SESSION STATUS") ||
+		strings.HasPrefix(upperSQL, "SHOW LOCAL STATUS") {
+		return se.showStatus(ctx, conn)
 	}
 
 	if strings.HasPrefix(upperSQL, "SHOW GLOBAL VARIABLES") {
@@ -499,6 +517,24 @@ func (se *ShowEmulator) showIndex(ctx context.Context, conn *pgx.Conn, sql strin
 	return conn.Query(ctx, query)
 }
 
+func (se *ShowEmulator) showCollation(ctx context.Context, conn *pgx.Conn, sql string) (pgx.Rows, error) {
+	likePattern := ""
+	if m := showTablesLikePattern.FindStringSubmatch(sql); m != nil {
+		likePattern = m[1]
+	}
+	query, args := BuildShowCollationSQL(likePattern)
+	return conn.Query(ctx, query, args...)
+}
+
+func (se *ShowEmulator) showCharset(ctx context.Context, conn *pgx.Conn, sql string) (pgx.Rows, error) {
+	likePattern := ""
+	if m := showTablesLikePattern.FindStringSubmatch(sql); m != nil {
+		likePattern = m[1]
+	}
+	query, args := BuildShowCharsetSQL(likePattern)
+	return conn.Query(ctx, query, args...)
+}
+
 func (se *ShowEmulator) showStatus(ctx context.Context, conn *pgx.Conn) (pgx.Rows, error) {
 	query := `
 		SELECT 'Uptime' AS "Variable_name", '0' AS "Value"
@@ -545,30 +581,82 @@ func (se *ShowEmulator) showVariables(ctx context.Context, conn *pgx.Conn, sql s
 		}
 	}
 
-	query := `
-		SELECT
-			'version' AS "Variable_name",
-			version() AS "Value"
-		UNION ALL
-		SELECT 'character_set_client', 'utf8mb4'
-		UNION ALL
-		SELECT 'character_set_connection', 'utf8mb4'
-		UNION ALL
-		SELECT 'character_set_results', 'utf8mb4'
-		UNION ALL
-		SELECT 'character_set_server', 'utf8mb4'
-		UNION ALL
-		SELECT 'collation_connection', 'utf8mb4_general_ci'
-		UNION ALL
-		SELECT 'collation_server', 'utf8mb4_general_ci'
-		UNION ALL
-		SELECT 'autocommit', 'ON'
-		UNION ALL
-		SELECT 'max_allowed_packet', '67108864'
-		UNION ALL
-		SELECT 'sql_mode', 'TRADITIONAL'
-	`
-	return conn.Query(ctx, query)
+	// The version row must carry the configured MySQL version: Connector/J
+	// parses it as a MySQL version string, and PostgreSQL's version() would
+	// crash the 5.1 driver during connect.
+	version := "5.7.42"
+	if v, found, err := GetMySQLVarValue(ctx, conn, "version"); err == nil && found && v != "" {
+		version = v
+	}
+
+	query, args := BuildShowVariablesSQL(version)
+	return conn.Query(ctx, query, args...)
+}
+
+// BuildShowVariablesSQL returns the SHOW VARIABLES result: a MySQL-shaped
+// (Variable_name, Value) table with the variable set MySQL clients consume
+// after connecting. Connector/J loads all rows into a map and then reads
+// many keys by name (sql_mode, tx_isolation, max_allowed_packet,
+// sql_auto_is_null, have_ssl, ...), so the set must be comprehensive and
+// consistent with @@variable answers.
+func BuildShowVariablesSQL(versionValue string) (string, []interface{}) {
+	rows := [][2]string{
+		{"version", "$1"},
+		{"version_comment", "'MySQL Community Server (GPL)'"},
+		{"version_compile_machine", "'x86_64'"},
+		{"version_compile_os", "'Linux'"},
+		{"protocol_version", "'10'"},
+		{"autocommit", "'ON'"},
+		{"auto_increment_increment", "'1'"},
+		{"auto_increment_offset", "'1'"},
+		{"character_set_client", "'utf8mb4'"},
+		{"character_set_connection", "'utf8mb4'"},
+		{"character_set_results", "'utf8mb4'"},
+		{"character_set_server", "'utf8mb4'"},
+		{"character_set_database", "'utf8mb4'"},
+		{"character_set_system", "'utf8'"},
+		{"collation_connection", "'utf8mb4_general_ci'"},
+		{"collation_database", "'utf8mb4_general_ci'"},
+		{"collation_server", "'utf8mb4_general_ci'"},
+		{"init_connect", "''"},
+		{"interactive_timeout", "'28800'"},
+		{"wait_timeout", "'28800'"},
+		{"net_read_timeout", "'30'"},
+		{"net_write_timeout", "'60'"},
+		{"license", "'GPL'"},
+		{"lower_case_file_system", "'OFF'"},
+		{"lower_case_table_names", "'1'"},
+		{"max_allowed_packet", "'67108864'"},
+		{"max_connections", "'151'"},
+		{"net_buffer_length", "'16384'"},
+		{"max_join_size", "'18446744073709551615'"},
+		{"have_query_cache", "'YES'"},
+		{"query_cache_size", "'1048576'"},
+		{"query_cache_type", "'OFF'"},
+		{"sql_auto_is_null", "'OFF'"},
+		{"sql_mode", "'TRADITIONAL'"},
+		{"system_time_zone", "'UTC'"},
+		{"time_zone", "'SYSTEM'"},
+		{"transaction_isolation", "'READ-COMMITTED'"},
+		{"tx_isolation", "'READ-COMMITTED'"},
+		{"have_ssl", "'DISABLED'"},
+		{"have_openssl", "'DISABLED'"},
+		{"default_storage_engine", "'InnoDB'"},
+		{"storage_engine", "'InnoDB'"},
+		{"performance_schema", "'OFF'"},
+		{"read_only", "'OFF'"},
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT 'version' AS "Variable_name", $1 AS "Value"`)
+	for _, r := range rows {
+		if r[0] == "version" {
+			continue // already emitted above with the bound value
+		}
+		b.WriteString("\nUNION ALL\nSELECT '" + r[0] + "', " + r[1])
+	}
+
+	return b.String(), []interface{}{versionValue}
 }
 
 func (se *ShowEmulator) showWarnings(ctx context.Context, conn *pgx.Conn) (pgx.Rows, error) {

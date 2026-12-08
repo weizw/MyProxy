@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"MyProxy/internal/pool"
@@ -91,6 +92,7 @@ type ConnectionHandler struct {
 	pgConn        *pgx.Conn
 	pgDatabase    string // PG database the session connection is attached to
 	searchPathSet bool   // true after SET search_path has been executed
+	closeOnce     sync.Once
 }
 
 // ensurePGConn acquires the session's PostgreSQL connection and resolves
@@ -237,6 +239,12 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 	if err := ch.ensurePGConn(ctx); err != nil {
 		return nil, err
 	}
+
+	// Connector/J prefixes every query with a /* mysql-connector-java ... */
+	// comment; statement dispatch below is prefix-based, so strip it first
+	// (observed live: SHOW SESSION VARIABLES slipped past the SHOW router
+	// and died on PostgreSQL with `syntax error at or near "VARIABLES"`).
+	query = mapper.StripLeadingComments(query)
 
 	// SHOW [FULL] TABLES and SHOW TABLE STATUS take a dedicated path: their
 	// FROM/IN name may refer to another cluster database, which must be
@@ -627,6 +635,10 @@ func (ch *ConnectionHandler) HandleFieldList(table string, wildcard string) ([]*
 func (ch *ConnectionHandler) HandleStmtPrepare(query string) (int, int, interface{}, error) {
 	ctx := context.Background()
 
+	// Same comment-prefix stripping as HandleQuery: statement-type dispatch
+	// on execution (IsInformationSchemaQuery, isDML, ...) is prefix-based.
+	query = mapper.StripLeadingComments(query)
+
 	if err := ch.ensurePGConn(ctx); err != nil {
 		return 0, 0, nil, err
 	}
@@ -948,13 +960,21 @@ func (ch *ConnectionHandler) handleRegisterSlave(data []byte) error {
 	return nil
 }
 
+// Close releases the session's resources exactly once. COM_QUIT invokes it
+// from HandleOtherCommand, and the accept loop defers it for clients that
+// vanish without COM_QUIT (crash, container kill, TCP reset). That second
+// path previously never ran, leaking the dedicated PostgreSQL connection —
+// crash-restart loops exhaust the server with 53300 "too many clients"
+// (observed with Azkaban).
 func (ch *ConnectionHandler) Close() error {
-	ch.handler.metrics.DecActiveConnections()
-	ch.handler.sessionMgr.RemoveSession(ch.session.ID)
+	ch.closeOnce.Do(func() {
+		ch.handler.metrics.DecActiveConnections()
+		ch.handler.sessionMgr.RemoveSession(ch.session.ID)
 
-	if ch.pgConn != nil {
-		ch.handler.pgPool.ReleaseForSession(ch.session.ID)
-	}
+		if ch.pgConn != nil {
+			ch.handler.pgPool.ReleaseForSession(ch.session.ID)
+		}
+	})
 
 	return nil
 }
