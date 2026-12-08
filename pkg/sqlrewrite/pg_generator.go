@@ -1447,6 +1447,10 @@ var hexLiteralPattern = regexp.MustCompile(`\b0x((?:[0-9A-Fa-f]{2})+)\b`)
 // The TiDB parser rewrites 0x... input to this form (lowercased) when the
 // statement goes through the full AST pipeline. PostgreSQL would parse
 // X'...' as a BIT bit-string, not bytea, so these must be rewritten too.
+//
+// \b requires a non-word char before the X, so the X is a standalone token:
+// keywords ending in other letters (LIKE, TABLE, ...) can never match, and
+// identifiers ending in x are excluded too (no boundary between word chars).
 var xHexLiteralPattern = regexp.MustCompile(`(?i)\bX'((?:[0-9A-Fa-f]{2})+)'`)
 
 // unhexLiteralPattern matches UNHEX('...') with a single quoted literal.

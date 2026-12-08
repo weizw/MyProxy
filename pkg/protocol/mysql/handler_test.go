@@ -146,63 +146,7 @@ func TestIsKillStatement(t *testing.T) {
 	}
 }
 
-func TestExtractInsertTableName(t *testing.T) {
-	tests := []struct {
-		name     string
-		sql      string
-		expected string
-	}{
-		{
-			name:     "simple INSERT INTO",
-			sql:      "INSERT INTO users (name) VALUES ('test')",
-			expected: "users",
-		},
-		{
-			name:     "INSERT INTO with schema",
-			sql:      "INSERT INTO public.users (name) VALUES ('test')",
-			expected: "public.users",
-		},
-		{
-			name:     "INSERT INTO lowercase",
-			sql:      "insert into users (name) values ('test')",
-			expected: "users",
-		},
-		{
-			name:     "INSERT INTO with backticks",
-			sql:      "INSERT INTO `users` (name) VALUES ('test')",
-			expected: "users",
-		},
-		{
-			name:     "INSERT INTO with double quotes",
-			sql:      "INSERT INTO \"users\" (name) VALUES ('test')",
-			expected: "users",
-		},
-		{
-			name:     "SELECT statement",
-			sql:      "SELECT * FROM users",
-			expected: "",
-		},
-		{
-			name:     "UPDATE statement",
-			sql:      "UPDATE users SET name = 'test'",
-			expected: "",
-		},
-		{
-			name:     "empty string",
-			sql:      "",
-			expected: "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := extractInsertTableName(tt.sql)
-			if result != tt.expected {
-				t.Errorf("extractInsertTableName(%q) = %q, expected %q", tt.sql, result, tt.expected)
-			}
-		})
-	}
-}
+// TestExtractInsertTableName lives in extract_insert_table_test.go.
 
 func TestExtractCreateTableName(t *testing.T) {
 	tests := []struct {

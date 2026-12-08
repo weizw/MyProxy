@@ -418,6 +418,10 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 	rewrittenSQL, err := ch.handler.rewriter.Rewrite(query)
 	if err != nil {
 		ch.handler.metrics.IncErrors("rewrite")
+		// Rewrite failures were previously returned to the client silently:
+		// no query_error line appeared (the statement never reached
+		// PostgreSQL), hiding real failures from the operator log.
+		ch.handler.logger.LogError(ch.session.ID, ch.session.User, ch.session.ClientAddr, "rewrite", err)
 		return nil, err
 	}
 
@@ -466,7 +470,17 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 					var id int64
 					if err := rows.Scan(&id); err == nil {
 						lastInsertID = uint64(id)
+					} else {
+						// Previously swallowed: a scan failure silently left
+						// insert_id 0 in the OK packet, breaking Connector/J
+						// getGeneratedKeys (nacos "insert config_info fail").
+						ch.handler.logger.Warn("RETURNING id scan failed",
+							zap.String("table", tableName),
+							zap.Error(err))
 					}
+				} else {
+					ch.handler.logger.Warn("INSERT RETURNING produced no rows",
+						zap.String("table", tableName))
 				}
 				rowsAffected = 1 // INSERT with RETURNING always affects 1 row if successful
 			} else {
@@ -480,6 +494,13 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 				}
 				rowsAffected = cmdTag.RowsAffected()
 			}
+
+			// Observability: the OK packet's insert_id is what Connector/J
+			// getGeneratedKeys consumes (nacos publish depends on it).
+			ch.handler.logger.Info("INSERT auto-increment resolved",
+				zap.String("table", tableName),
+				zap.String("auto_incr_column", autoIncrColumn),
+				zap.Uint64("insert_id", lastInsertID))
 		} else {
 			// Use Exec for non-INSERT DDL/DML statements
 			cmdTag, err := ch.pgConn.Exec(ctx, rewrittenSQL)
@@ -743,7 +764,17 @@ func (ch *ConnectionHandler) HandleStmtExecute(data interface{}, query string, a
 					var id int64
 					if err := rows.Scan(&id); err == nil {
 						lastInsertID = uint64(id)
+					} else {
+						// Previously swallowed: a scan failure silently left
+						// insert_id 0 in the OK packet, breaking Connector/J
+						// getGeneratedKeys.
+						ch.handler.logger.Warn("RETURNING id scan failed",
+							zap.String("table", tableName),
+							zap.Error(err))
 					}
+				} else {
+					ch.handler.logger.Warn("INSERT RETURNING produced no rows",
+						zap.String("table", tableName))
 				}
 				rowsAffected = 1 // INSERT with RETURNING always affects 1 row if successful
 			} else {
@@ -755,6 +786,13 @@ func (ch *ConnectionHandler) HandleStmtExecute(data interface{}, query string, a
 				}
 				rowsAffected = cmdTag.RowsAffected()
 			}
+
+			// Observability: the OK packet's insert_id is what Connector/J
+			// getGeneratedKeys consumes (nacos publish depends on it).
+			ch.handler.logger.Info("INSERT auto-increment resolved",
+				zap.String("table", tableName),
+				zap.String("auto_incr_column", autoIncrColumn),
+				zap.Uint64("insert_id", lastInsertID))
 		} else {
 			// Execute non-INSERT DML statements normally
 			cmdTag, err := ch.pgConn.Exec(ctx, stmt.SQL, convertedArgs...)
@@ -1619,28 +1657,73 @@ func (ch *ConnectionHandler) handleKillCommand(ctx context.Context, query string
 	return &mysql.Result{Status: 0}, nil
 }
 
-// extractInsertTableName extracts the table name from an INSERT statement
+// extractInsertTableName extracts the target table name from an INSERT
+// statement. It handles quoted identifiers (`db`.`tbl`, "db"."tbl"),
+// schema qualification, and both "tbl(cols)" and "tbl (cols)" spacing.
+//
+// The previous whitespace-splitting implementation returned garbage such
+// as "config_info(data_id," for INSERTs whose column list follows the
+// table name. Auto-increment detection then missed the table, the INSERT
+// ran without RETURNING, and the OK packet's insert_id stayed 0 — silently
+// breaking Connector/J getGeneratedKeys (nacos "insert config_info fail").
 func extractInsertTableName(sql string) string {
 	upper := strings.ToUpper(sql)
+	// "INSERT IGNORE INTO" does not contain "INSERT INTO" as a substring,
+	// so it needs its own probe.
 	idx := strings.Index(upper, "INSERT INTO")
+	kwLen := len("INSERT INTO")
+	if ignoreIdx := strings.Index(upper, "INSERT IGNORE INTO"); ignoreIdx != -1 {
+		idx = ignoreIdx
+		kwLen = len("INSERT IGNORE INTO")
+	}
 	if idx == -1 {
 		return ""
 	}
 
-	// Skip "INSERT INTO "
-	start := idx + 12
-	sql = strings.TrimSpace(sql[start:])
+	s := strings.TrimSpace(sql[idx+kwLen:])
 
-	// Remove quotes if present
-	sql = strings.Trim(sql, "`\"")
-
-	// Get the first word (table name)
-	parts := strings.Fields(sql)
-	if len(parts) == 0 {
-		return ""
+	// consumeIdent reads one identifier token: `quoted`, "quoted", or a
+	// bare run delimited by whitespace, '(' (start of the column list) or
+	// '.' (db qualifier).
+	consumeIdent := func(s string) (ident, rest string, ok bool) {
+		if s == "" {
+			return "", "", false
+		}
+		if s[0] == '`' || s[0] == '"' {
+			q := s[0]
+			end := strings.IndexByte(s[1:], q)
+			if end < 0 {
+				return "", "", false
+			}
+			return s[1 : 1+end], s[2+end:], true
+		}
+		i := 0
+		for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '(' && s[i] != '.' {
+			i++
+		}
+		if i == 0 {
+			return "", "", false
+		}
+		return s[:i], s[i:], true
 	}
 
-	return strings.Trim(parts[0], "`\"")
+	ident, rest, ok := consumeIdent(s)
+	if !ok {
+		return ""
+	}
+	// Follow db.tbl qualification (spaces around the dot are legal).
+	for {
+		next := strings.TrimLeft(rest, " \t\n")
+		if !strings.HasPrefix(next, ".") {
+			break
+		}
+		part, r, partOk := consumeIdent(strings.TrimLeft(next[1:], " \t\n"))
+		if !partOk {
+			break
+		}
+		ident, rest = part, r
+	}
+	return ident
 }
 
 // extractCreateTableName extracts the table name from a CREATE TABLE statement

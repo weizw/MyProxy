@@ -78,6 +78,24 @@ func TestPostProcess_HexLiterals(t *testing.T) {
 			`SELECT * FROM t WHERE id = '\xDEADBEEF'::bytea`,
 		},
 		{
+			// Regression guards: keywords ending in letters followed by
+			// string literals must never be mistaken for X'hex' literals
+			// (the \b before X enforces a standalone X token).
+			"like with empty string",
+			`SELECT count(*) FROM config_info WHERE tenant_id LIKE ''`,
+			`SELECT count(*) FROM config_info WHERE tenant_id LIKE ''`,
+		},
+		{
+			"like with pattern",
+			`SELECT * FROM t WHERE name LIKE 'abc%'`,
+			`SELECT * FROM t WHERE name LIKE 'abc%'`,
+		},
+		{
+			"table-quote literal untouched",
+			`SELECT * FROM t WHERE opt = TABLE'x'`,
+			`SELECT * FROM t WHERE opt = TABLE'x'`,
+		},
+		{
 			"unhex lowercase",
 			`SELECT * FROM t WHERE id = unhex('deadbeef')`,
 			`SELECT * FROM t WHERE id = decode('deadbeef', 'hex')`,

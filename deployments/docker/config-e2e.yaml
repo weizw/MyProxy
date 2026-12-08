@@ -26,13 +26,14 @@ security:
 
 sql_rewrite:
   enabled: true
-  debug_sql: false
+  debug_sql: true
 
 observability:
   metrics_port: 9091
   log_level: "info"
-  log_format: "console"
-  enable_query_log: false
+  log_format: "json"
+  enable_query_log: true
+  redact_parameters: false 
 
 schema_cache:
   enabled: true
