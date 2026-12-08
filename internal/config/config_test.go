@@ -40,3 +40,36 @@ func TestValidateRejectsEmptyMySQLVersion(t *testing.T) {
 	cfg.Server.MySQLVersion = ""
 	assert.Error(t, cfg.Validate())
 }
+
+// The handshake collation must be configurable. go-mysql's default is 255
+// (utf8mb4_0900_ai_ci, a MySQL 8.0 collation): Connector/J 5.1 — used by
+// Azkaban and other legacy stacks — has no mapping for it and dies with an
+// NPE in getServerCharacterEncoding during the handshake. The default must
+// be a collation every driver from 5.1 up knows: 45 = utf8mb4_general_ci.
+
+func TestDefaultConfigCollationID(t *testing.T) {
+	cfg := DefaultConfig()
+	assert.Equal(t, uint8(45), cfg.Server.MySQLCollationID)
+}
+
+func TestLoadConfigCollationIDOverride(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+server:
+  host: "0.0.0.0"
+  port: 3306
+  mysql_collation_id: 33
+`), 0o644))
+
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	assert.Equal(t, uint8(33), cfg.Server.MySQLCollationID)
+	require.NoError(t, cfg.Validate())
+}
+
+func TestValidateRejectsZeroCollationID(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Server.MySQLCollationID = 0
+	assert.Error(t, cfg.Validate())
+}

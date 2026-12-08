@@ -2,6 +2,10 @@ server:
   host: "0.0.0.0"
   port: 3306
   mysql_version: "5.7.42"
+  # Handshake collation: 45 = utf8mb4_general_ci. go-mysql's default 255
+  # (utf8mb4_0900_ai_ci, MySQL 8.0 only) breaks Connector/J 5.1 clients
+  # (Azkaban) with an NPE during the handshake.
+  mysql_collation_id: 45
   max_connections: 100
   read_timeout: 30s
   write_timeout: 30s

@@ -22,8 +22,9 @@ type Config struct {
 type ServerConfig struct {
 	Host           string        `yaml:"host"`
 	Port           int           `yaml:"port"`
-	MySQLVersion   string        `yaml:"mysql_version"`
-	MaxConnections int           `yaml:"max_connections"`
+	MySQLVersion    string        `yaml:"mysql_version"`
+	MySQLCollationID uint8        `yaml:"mysql_collation_id"`
+	MaxConnections  int           `yaml:"max_connections"`
 	MaxPacketSize  int64         `yaml:"max_packet_size"`
 	ReadTimeout    time.Duration `yaml:"read_timeout"`
 	WriteTimeout   time.Duration `yaml:"write_timeout"`
@@ -94,10 +95,11 @@ type BinlogConfig struct {
 func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
-			Host:           "0.0.0.0",
-			Port:           3306,
-			MySQLVersion:   "5.7.42",
-			MaxConnections: 1000,
+			Host:             "0.0.0.0",
+			Port:             3306,
+			MySQLVersion:     "5.7.42",
+			MySQLCollationID: 45, // utf8mb4_general_ci: known to every driver from Connector/J 5.1 up
+			MaxConnections:   1000,
 			MaxPacketSize:  16777216,
 			ReadTimeout:    30 * time.Second,
 			WriteTimeout:   30 * time.Second,
@@ -192,6 +194,13 @@ func (c *Config) Validate() error {
 
 	if c.Server.MySQLVersion == "" {
 		return fmt.Errorf("mysql_version is required")
+	}
+
+	// Collation 0 is never valid on the wire; go-mysql's 255 default
+	// (utf8mb4_0900_ai_ci) is rejected here only via the explicit default —
+	// 45 keeps Connector/J 5.1 (Azkaban) from NPE-ing during the handshake.
+	if c.Server.MySQLCollationID == 0 {
+		return fmt.Errorf("mysql_collation_id must be set (45 = utf8mb4_general_ci, 33 = utf8_general_ci)")
 	}
 
 	if c.Server.MaxPacketSize < 1024 {

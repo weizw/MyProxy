@@ -157,15 +157,19 @@ func main() {
 	handler := my.NewHandler(pgPool, sessionMgr, rewriter, metrics, logger, cfg.SQLRewrite.DebugSQL, replServer)
 	authUser, authPassword := frontendAuthCredentials(cfg)
 
-	// Advertise the configured MySQL version in the handshake packet.
-	// go-mysql's default server hardcodes "8.0.11", but the emulation layer
-	// is MySQL 5.7-shaped, and an 8.0 identity induces 8.0-specific client
-	// behavior (Connector/J, mysqldump). mysql_native_password keeps old
+	// Advertise the configured MySQL version and collation in the handshake
+	// packet. go-mysql's defaults are "8.0.11" + collation 255
+	// (utf8mb4_0900_ai_ci), but the emulation layer is MySQL 5.7-shaped: an
+	// 8.0 identity induces 8.0-specific client behavior in Connector/J and
+	// mysqldump, and collation 255 is unknown to Connector/J 5.1 (Azkaban),
+	// which NPEs in getServerCharacterEncoding during the handshake. The
+	// configured collation (default 45 = utf8mb4_general_ci) keeps every
+	// driver from 5.1 up connecting. mysql_native_password keeps old
 	// drivers connecting; TLS is not offered (generate certs and pass a
 	// tlsConfig here to enable it).
 	mysqlServer := server.NewServer(
 		cfg.Server.MySQLVersion,
-		gomysql.DEFAULT_COLLATION_ID,
+		cfg.Server.MySQLCollationID,
 		gomysql.AUTH_NATIVE_PASSWORD,
 		nil,
 		nil,
@@ -177,6 +181,7 @@ func main() {
 
 	logger.Info("MySQL protocol identity",
 		zap.String("mysql_version", cfg.Server.MySQLVersion),
+		zap.Uint8("collation_id", cfg.Server.MySQLCollationID),
 		zap.String("auth_method", gomysql.AUTH_NATIVE_PASSWORD),
 	)
 
