@@ -3,7 +3,6 @@ package mysql
 import (
 	"testing"
 
-	"MyProxy/internal/pool"
 	"MyProxy/pkg/observability"
 	"MyProxy/pkg/session"
 
@@ -23,25 +22,13 @@ import (
 func TestConnectionHandlerCloseIsIdempotent(t *testing.T) {
 	metrics := observability.NewMetrics()
 	sessionMgr := session.NewManager()
-	logger, err := observability.NewLogger("info", "console", true)
+	logger, err := observability.NewLogger("info", "json", true)
 	require.NoError(t, err)
 
-	// NewPool does not dial (main.go pings separately), so a fake host is
-	// fine here; Close only does pool bookkeeping for an absent session.
-	pgPool, err := pool.NewPool(&pool.Config{
-		Host:        "localhost",
-		Port:        1,
-		Database:    "nonexistent",
-		User:        "u",
-		Password:    "p",
-		SSLMode:     "disable",
-		MaxPoolSize: 1,
-		Mode:        pool.ConnectionMode("session_affinity"),
-	})
-	require.NoError(t, err)
-
+	// Close touches the pool only when ch.pgConn != nil; here it is nil, so
+	// a nil pool keeps the test local (pool.NewPool would dial PostgreSQL).
 	h := &Handler{
-		pgPool:     pgPool,
+		pgPool:     nil,
 		sessionMgr: sessionMgr,
 		metrics:    metrics,
 		logger:     logger,
