@@ -245,7 +245,9 @@ func main() {
 				// loops exhaust the server with 53300 "too many clients"
 				// (observed with Azkaban). Close is idempotent, so the
 				// COM_QUIT path firing first is fine.
-				defer connHandler.Close()
+				if ch, ok := connHandler.(*my.ConnectionHandler); ok {
+					defer ch.Close()
+				}
 
 					mysqlConn, err := mysqlServer.NewConn(c, authUser, authPassword, connHandler)
 				if err != nil {
