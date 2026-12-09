@@ -201,6 +201,11 @@ func (g *PGGenerator) PostProcess(sql string) string {
 	// `operator does not exist: smallint = boolean`.
 	sql = g.convertBooleanLiterals(sql)
 
+	// Translate MySQL time functions PG lacks (UTC_TIMESTAMP, TIMEDIFF,
+	// TIMESTAMPDIFF). MySql.Data (Connector/NET) probes the server
+	// timezone on every connection open with these.
+	sql = g.convertTimezoneFunctions(sql)
+
 	// Convert MySQL binary write syntax (0x literals, UNHEX(), HEX())
 	// to PostgreSQL bytea equivalents.
 	sql = g.convertBinaryLiterals(sql)
@@ -1225,7 +1230,18 @@ mainLoop:
 
 // removeTableOptions removes MySQL-specific table options
 // Examples: ENGINE=InnoDB, DEFAULT CHARSET=utf8mb4, COLLATE=utf8mb4_unicode_ci, etc.
+//
+// Gated to DDL statements: table options are only syntactically valid in
+// CREATE/ALTER TABLE, and the option removers are not fully string-aware —
+// a data statement's string content can embed `charset=utf8mb4` (nacos
+// publishes config XML with JDBC connection strings) and must never be
+// rewritten.
 func (g *PGGenerator) removeTableOptions(sql string) string {
+	trimmedUpper := strings.ToUpper(strings.TrimSpace(sql))
+	if !strings.HasPrefix(trimmedUpper, "CREATE TABLE") && !strings.HasPrefix(trimmedUpper, "ALTER TABLE") {
+		return sql
+	}
+
 	result := sql
 
 	// Remove ENGINE=xxx (at end of CREATE TABLE or before other options)
@@ -1536,29 +1552,27 @@ func (g *PGGenerator) convertDeleteLimit(sql string) string {
 	return sql
 }
 
-// hexLiteralPattern matches MySQL 0x<hex> binary-string literals (pairs of
-// hex digits only, like MySQL). PostgreSQL parses 0x... as an integer, so
-// these must become bytea hex literals.
-var hexLiteralPattern = regexp.MustCompile(`\b0x((?:[0-9A-Fa-f]{2})+)\b`)
+// anchoredHexLiteralPattern matches a MySQL 0x<hex> binary-string literal
+// (pairs of hex digits, like MySQL) at the start of s; callers enforce the
+// leading word boundary. PostgreSQL parses 0x... as an integer, so these
+// must become bytea hex literals.
+var anchoredHexLiteralPattern = regexp.MustCompile(`^0x((?:[0-9A-Fa-f]{2})+)`)
 
-// xHexLiteralPattern matches MySQL X'hex' / x'hex' binary-string literals.
-// The TiDB parser rewrites 0x... input to this form (lowercased) when the
+// anchoredXHexLiteralPattern matches X'hex' / x'hex' at the start of s. The
+// TiDB parser rewrites 0x... input to this form (lowercased) when the
 // statement goes through the full AST pipeline. PostgreSQL would parse
-// X'...' as a BIT bit-string, not bytea, so these must be rewritten too.
-//
-// \b requires a non-word char before the X, so the X is a standalone token:
-// keywords ending in other letters (LIKE, TABLE, ...) can never match, and
-// identifiers ending in x are excluded too (no boundary between word chars).
-var xHexLiteralPattern = regexp.MustCompile(`(?i)\bX'((?:[0-9A-Fa-f]{2})+)'`)
+// X'...' as a BIT bit-string, not bytea.
+var anchoredXHexLiteralPattern = regexp.MustCompile(`^[xX]'((?:[0-9A-Fa-f]{2})+)'`)
 
-// unhexLiteralPattern matches UNHEX('...') with a single quoted literal.
-// The general form UNHEX(expr) cannot be safely rewritten by regex.
-var unhexLiteralPattern = regexp.MustCompile(`(?i)\bUNHEX\s*\(\s*'([^']*)'\s*\)`)
+// anchoredUnhexFuncPattern matches UNHEX('...') with a single quoted
+// literal at the start of s. The general form UNHEX(expr) cannot be safely
+// rewritten by regex.
+var anchoredUnhexFuncPattern = regexp.MustCompile(`(?i)^UNHEX\s*\(\s*'([^']*)'\s*\)`)
 
-// hexFuncPattern matches HEX(arg) with a single non-parenthesized argument.
-// HEX(CONCAT(...)) is left untouched (cannot safely inject the second
-// argument by regex).
-var hexFuncPattern = regexp.MustCompile(`(?i)\bHEX\s*\(([^()]*)\)`)
+// anchoredHexFuncPattern matches HEX(arg) with a single non-parenthesized
+// argument at the start of s. HEX(CONCAT(...)) is left untouched (cannot
+// safely inject the second argument by regex).
+var anchoredHexFuncPattern = regexp.MustCompile(`(?i)^HEX\s*\(([^()]*)\)`)
 
 // convertBinaryLiterals rewrites MySQL binary write syntax to PostgreSQL:
 //
@@ -1572,14 +1586,278 @@ var hexFuncPattern = regexp.MustCompile(`(?i)\bHEX\s*\(([^()]*)\)`)
 // when a statement goes through the full AST pipeline, so both patterns
 // are handled.
 //
+// String-literal interiors are never touched: configuration content
+// regularly embeds hex-looking text (nacos publishes XML containing
+// Ethereum-style addresses value="0x7ef7..."), and rewriting inside the
+// string both breaks the statement (42601) and would corrupt the stored
+// content. Scanning uses MySQL string rules: \-escapes and '' doubling.
+//
 // Caveat: the rare pattern of 0x used as an integer literal (e.g.
 // WHERE flags = 0x01 against an int column) stops working, matching
 // MySQL's binary-string semantics of 0x instead of PG's integer reading.
 func (g *PGGenerator) convertBinaryLiterals(sql string) string {
-	result := hexLiteralPattern.ReplaceAllString(sql, `'\x$1'::bytea`)
-	result = xHexLiteralPattern.ReplaceAllString(result, `'\x$1'::bytea`)
-	result = unhexLiteralPattern.ReplaceAllString(result, `decode('$1', 'hex')`)
-	result = hexFuncPattern.ReplaceAllString(result, `encode($1, 'hex')`)
+	var out strings.Builder
+	out.Grow(len(sql))
+	n := len(sql)
+	i := 0
+	for i < n {
+		// Copy string literals verbatim (with \-escapes and '' doubling).
+		if sql[i] == '\'' {
+			end := i + 1
+			for end < n {
+				if sql[end] == '\\' && end+1 < n {
+					end += 2
+					continue
+				}
+				if sql[end] == '\'' {
+					if end+1 < n && sql[end+1] == '\'' {
+						end += 2
+						continue
+					}
+					end++
+					break
+				}
+				end++
+			}
+			if end > n {
+				end = n
+			}
+			out.WriteString(sql[i:end])
+			i = end
+			continue
+		}
+
+		// Bare tokens need a word boundary before them (like the \b the
+		// previous regexes used); check the previous INPUT byte, since
+		// replacements make input and output positions diverge.
+		atWordStart := i == 0 || !isWordByte(sql[i-1])
+		if atWordStart {
+			switch sql[i] {
+			case '0':
+				if i+1 < n && sql[i+1] == 'x' {
+					if m := anchoredHexLiteralPattern.FindStringSubmatch(sql[i:]); m != nil {
+						end := i + len(m[0])
+						// Trailing word boundary (the old \b): 0x12345
+						// (odd leftover digits) is not a valid hex literal.
+						if end >= n || !isWordByte(sql[end]) {
+							out.WriteString(`'\x` + m[1] + `'::bytea`)
+							i = end
+							continue
+						}
+					}
+				}
+			case 'x', 'X':
+				if m := anchoredXHexLiteralPattern.FindStringSubmatch(sql[i:]); m != nil {
+					out.WriteString(`'\x` + m[1] + `'::bytea`)
+					i += len(m[0])
+					continue
+				}
+			case 'u', 'U':
+				if m := anchoredUnhexFuncPattern.FindStringSubmatch(sql[i:]); m != nil {
+					out.WriteString(`decode('` + m[1] + `', 'hex')`)
+					i += len(m[0])
+					continue
+				}
+			case 'h', 'H':
+				if m := anchoredHexFuncPattern.FindStringSubmatch(sql[i:]); m != nil {
+					out.WriteString(`encode(` + m[1] + `, 'hex')`)
+					i += len(m[0])
+					continue
+				}
+			}
+		}
+
+		out.WriteByte(sql[i])
+		i++
+	}
+	return out.String()
+}
+
+// utcTimestampPattern matches the bare function call UTC_TIMESTAMP()
+// (case-insensitive, MySQL allows no args only) at the start of s; the
+// caller enforces the leading word boundary.
+var utcTimestampPattern = regexp.MustCompile(`(?i)^UTC_TIMESTAMP\s*\(\s*\)`)
+
+// convertTimezoneFunctions translates MySQL time functions that PostgreSQL
+// lacks and that clients call during connection setup:
+//
+//	MySql.Data (Connector/NET) Driver.GetTimeZoneOffset probes
+//	`SELECT TIMEDIFF(NOW(), UTC_TIMESTAMP())` on every open.
+//
+//	UTC_TIMESTAMP()            -> (now() AT TIME ZONE 'utc')
+//	TIMEDIFF(a, b)             -> ((a)::timestamp - (b)::timestamp)
+//	TIMESTAMPDIFF(unit, a, b)  -> EXTRACT(EPOCH FROM (b - a)) scaled by unit
+//
+// The ::timestamp casts are load-bearing: CURRENT_TIMESTAMP is a
+// timestamptz and `timestamptz - timestamp` has no PG operator; casting both
+// sides yields an interval (which also renders "08:00:00", the TIME format
+// Connector/NET expects). TIMESTAMPDIFF keeps MySQL's b-a argument order
+// and integer truncation ((numeric / int)::bigint truncates).
+func (g *PGGenerator) convertTimezoneFunctions(sql string) string {
+	result := g.convertTimediff(sql)
+	result = g.convertTimestampdiff(result)
+	result = g.replaceUTCTimestamp(result)
+	return result
+}
+
+// replaceUTCTimestamp rewrites bare UTC_TIMESTAMP() calls to the PG
+// equivalent current-UTC-timestamp expression. String-literal interiors
+// are never touched (the scan uses MySQL string rules: \-escapes and ''
+// doubling).
+func (g *PGGenerator) replaceUTCTimestamp(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	n := len(sql)
+	i := 0
+	for i < n {
+		if sql[i] == '\'' {
+			end := i + 1
+			for end < n {
+				if sql[end] == '\\' && end+1 < n {
+					end += 2
+					continue
+				}
+				if sql[end] == '\'' {
+					if end+1 < n && sql[end+1] == '\'' {
+						end += 2
+						continue
+					}
+					end++
+					break
+				}
+				end++
+			}
+			if end > n {
+				end = n
+			}
+			b.WriteString(sql[i:end])
+			i = end
+			continue
+		}
+
+		atWordStart := i == 0 || !isWordByte(sql[i-1])
+		if atWordStart {
+			if m := utcTimestampPattern.FindString(sql[i:]); m != "" {
+				end := i + len(m)
+				if end >= n || !isWordByte(sql[end]) {
+					b.WriteString("(now() AT TIME ZONE 'utc')")
+					i = end
+					continue
+				}
+			}
+		}
+
+		b.WriteByte(sql[i])
+		i++
+	}
+	return b.String()
+}
+
+// convertTimediff rewrites TIMEDIFF(a, b) to a PG interval expression.
+func (g *PGGenerator) convertTimediff(sql string) string {
+	result := sql
+	searchPos := 0
+	for {
+		upperPart := strings.ToUpper(result[searchPos:])
+		idx := strings.Index(upperPart, "TIMEDIFF(")
+		if idx == -1 {
+			break
+		}
+		idx += searchPos
+		if idx > 0 && isWordByte(result[idx-1]) {
+			searchPos = idx + len("TIMEDIFF(")
+			continue
+		}
+		if g.isInString(result, idx) {
+			searchPos = idx + len("TIMEDIFF(")
+			continue
+		}
+		parenStart := idx + len("TIMEDIFF") // position of '('
+		parenEnd := g.findMatchingParen(result, parenStart)
+		if parenEnd == -1 {
+			searchPos = idx + len("TIMEDIFF(")
+			continue
+		}
+		args := g.splitFuncArgs(result[parenStart+1 : parenEnd])
+		if len(args) != 2 {
+			searchPos = idx + len("TIMEDIFF(")
+			continue
+		}
+		a := strings.TrimSpace(args[0])
+		b := strings.TrimSpace(args[1])
+		newExpr := "((" + a + ")::timestamp - (" + b + ")::timestamp)"
+		result = result[:idx] + newExpr + result[parenEnd+1:]
+		searchPos = idx + len(newExpr)
+	}
+	return result
+}
+
+// convertTimestampdiff rewrites TIMESTAMPDIFF(unit, a, b) (MySQL semantics:
+// b - a, truncated to an integer in the given unit) to PG expressions.
+func (g *PGGenerator) convertTimestampdiff(sql string) string {
+	result := sql
+	searchPos := 0
+	for {
+		upperPart := strings.ToUpper(result[searchPos:])
+		idx := strings.Index(upperPart, "TIMESTAMPDIFF(")
+		if idx == -1 {
+			break
+		}
+		idx += searchPos
+		if idx > 0 && isWordByte(result[idx-1]) {
+			searchPos = idx + len("TIMESTAMPDIFF(")
+			continue
+		}
+		if g.isInString(result, idx) {
+			searchPos = idx + len("TIMESTAMPDIFF(")
+			continue
+		}
+		parenStart := idx + len("TIMESTAMPDIFF") // position of '('
+		parenEnd := g.findMatchingParen(result, parenStart)
+		if parenEnd == -1 {
+			searchPos = idx + len("TIMESTAMPDIFF(")
+			continue
+		}
+		args := g.splitFuncArgs(result[parenStart+1 : parenEnd])
+		if len(args) != 3 {
+			searchPos = idx + len("TIMESTAMPDIFF(")
+			continue
+		}
+		unit := strings.ToUpper(strings.TrimSpace(args[0]))
+		a := strings.TrimSpace(args[1])
+		b := strings.TrimSpace(args[2])
+		bTs := "(" + b + ")::timestamp"
+		aTs := "(" + a + ")::timestamp"
+		diff := "(" + bTs + " - " + aTs + ")"
+
+		var newExpr string
+		switch unit {
+		case "SECOND":
+			newExpr = "EXTRACT(EPOCH FROM " + diff + ")::bigint"
+		case "MINUTE":
+			newExpr = "(EXTRACT(EPOCH FROM " + diff + ") / 60)::bigint"
+		case "HOUR":
+			newExpr = "(EXTRACT(EPOCH FROM " + diff + ") / 3600)::bigint"
+		case "DAY":
+			newExpr = "(EXTRACT(EPOCH FROM " + diff + ") / 86400)::bigint"
+		case "WEEK":
+			newExpr = "(EXTRACT(EPOCH FROM " + diff + ") / 604800)::bigint"
+		case "YEAR":
+			newExpr = "EXTRACT(YEAR FROM age(" + bTs + ", " + aTs + "))::bigint"
+		case "MONTH":
+			newExpr = "(EXTRACT(YEAR FROM age(" + bTs + ", " + aTs + ")) * 12 + EXTRACT(MONTH FROM age(" + bTs + ", " + aTs + ")))::bigint"
+		default:
+			// Unknown unit: leave the call untouched.
+			newExpr = ""
+		}
+		if newExpr == "" {
+			searchPos = idx + len("TIMESTAMPDIFF(")
+			continue
+		}
+
+		result = result[:idx] + newExpr + result[parenEnd+1:]
+		searchPos = idx + len(newExpr)
+	}
 	return result
 }
 
