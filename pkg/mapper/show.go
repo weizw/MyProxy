@@ -556,28 +556,18 @@ func (se *ShowEmulator) showVariables(ctx context.Context, conn *pgx.Conn, sql s
 		if len(parts) > 1 {
 			pattern := strings.TrimSpace(parts[1])
 			pattern = strings.Trim(pattern, "'\"")
-			cleanPattern := strings.ReplaceAll(pattern, "%", "")
 
-			// Try variable mapping table first
-			if cleanPattern != "" {
-				if value, found, err := GetMySQLVarValue(ctx, conn, cleanPattern); found {
-					if err != nil {
-						return nil, err
-					}
-					query := fmt.Sprintf(`SELECT '%s' AS "Variable_name", '%s' AS "Value"`, cleanPattern, value)
-					return conn.Query(ctx, query)
-				}
+			version := "5.7.42"
+			if v, found, err := GetMySQLVarValue(ctx, conn, "version"); err == nil && found && v != "" {
+				version = v
 			}
 
-			// Fallback to pg_settings
-			pgPattern := strings.ReplaceAll(pattern, "%", "%%")
-			query := fmt.Sprintf(`
-				SELECT name AS "Variable_name", setting AS "Value"
-				FROM pg_settings
-				WHERE name LIKE '%s'
-				ORDER BY name
-			`, pgPattern)
-			return conn.Query(ctx, query)
+			// Answer from the proxy's own variable registry (MySQL's
+			// universe), never pg_settings: MySql.Data 8.x probes
+			// `SHOW VARIABLES LIKE 'character_set_%'` during connect and
+			// crashes parsing an empty result before any query is sent.
+			query, args := BuildShowVariablesLikeSQL(pattern, version)
+			return conn.Query(ctx, query, args...)
 		}
 	}
 
@@ -593,15 +583,83 @@ func (se *ShowEmulator) showVariables(ctx context.Context, conn *pgx.Conn, sql s
 	return conn.Query(ctx, query, args...)
 }
 
-// BuildShowVariablesSQL returns the SHOW VARIABLES result: a MySQL-shaped
-// (Variable_name, Value) table with the variable set MySQL clients consume
-// after connecting. Connector/J loads all rows into a map and then reads
-// many keys by name (sql_mode, tx_isolation, max_allowed_packet,
-// sql_auto_is_null, have_ssl, ...), so the set must be comprehensive and
-// consistent with @@variable answers.
-func BuildShowVariablesSQL(versionValue string) (string, []interface{}) {
+// likeMatch reports whether name matches a MySQL LIKE pattern
+// (case-insensitive; % matches any run, _ matches one char).
+func likeMatch(pattern, name string) bool {
+	// DP table: (i bytes of pattern) x (j bytes of name) — byte-wise is
+	// safe here: names and patterns are ASCII.
+	p := []byte(pattern)
+	s := []byte(name)
+	m := len(p)
+	n := len(s)
+	dp := make([]bool, (m+1)*(n+1))
+	at := func(i, j int) bool { return dp[i*(n+1)+j] }
+	set := func(i, j int, v bool) { dp[i*(n+1)+j] = v }
+
+	set(0, 0, true)
+	for j := 1; j <= n; j++ {
+		set(0, j, false)
+	}
+	for i := 1; i <= m; i++ {
+		pc := lowerByte(p[i-1])
+		set(i, 0, at(i-1, 0) && pc == '%')
+		for j := 1; j <= n; j++ {
+			sc := lowerByte(s[j-1])
+			switch pc {
+			case '%':
+				set(i, j, at(i-1, j) || at(i, j-1))
+			case '_':
+				set(i, j, at(i-1, j-1))
+			default:
+				set(i, j, at(i-1, j-1) && pc == sc)
+			}
+		}
+	}
+	return at(m, n)
+}
+
+func lowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + 32
+	}
+	return b
+}
+
+// BuildShowVariablesLikeSQL returns the SHOW VARIABLES LIKE 'pat' result:
+// the rows of the proxy's variable registry (the same universe
+// BuildShowVariablesSQL serves) filtered by a MySQL LIKE pattern
+// (case-insensitive). Never falls back to pg_settings — MySQL variables do
+// not exist there, and drivers such as MySql.Data 8.x crash on the empty
+// result during connect. A pattern matching nothing yields a well-formed
+// typed empty set (''::text columns), never NULL-typed columns.
+func BuildShowVariablesLikeSQL(pattern, versionValue string) (string, []interface{}) {
+	rows := showVariablesRegistry(versionValue)
+
+	var matched [][2]string
+	for _, r := range rows {
+		if likeMatch(pattern, r[0]) {
+			matched = append(matched, [2]string{r[0], r[1]})
+		}
+	}
+
+	if len(matched) == 0 {
+		// Typed empty set: text columns (not NULL), zero rows.
+		return `SELECT ''::text AS "Variable_name", ''::text AS "Value" WHERE false`, nil
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT '` + matched[0][0] + `' AS "Variable_name", ` + matched[0][1] + ` AS "Value"`)
+	for _, r := range matched[1:] {
+		b.WriteString("\nUNION ALL\nSELECT '" + r[0] + "', " + r[1])
+	}
+	return b.String(), nil
+}
+
+// showVariablesRegistry returns the (name, SQL-literal value) rows of the
+// variable registry, with the version row bound to the configured value.
+func showVariablesRegistry(versionValue string) [][2]string {
 	rows := [][2]string{
-		{"version", "$1"},
+		{"version", "'" + versionValue + "'"},
 		{"version_comment", "'MySQL Community Server (GPL)'"},
 		{"version_compile_machine", "'x86_64'"},
 		{"version_compile_os", "'Linux'"},
@@ -646,6 +704,18 @@ func BuildShowVariablesSQL(versionValue string) (string, []interface{}) {
 		{"performance_schema", "'OFF'"},
 		{"read_only", "'OFF'"},
 	}
+	return rows
+}
+
+// BuildShowVariablesSQL returns the SHOW VARIABLES result: a MySQL-shaped
+// (Variable_name, Value) table with the variable set MySQL clients consume
+// after connecting. Connector/J loads all rows into a map and then reads
+// many keys by name (sql_mode, tx_isolation, max_allowed_packet,
+// sql_auto_is_null, have_ssl, ...), so the set must be comprehensive and
+// consistent with @@variable answers. The row set lives in
+// showVariablesRegistry (single source, shared with the LIKE path).
+func BuildShowVariablesSQL(versionValue string) (string, []interface{}) {
+	rows := showVariablesRegistry(versionValue)
 
 	var b strings.Builder
 	b.WriteString(`SELECT 'version' AS "Variable_name", $1 AS "Value"`)
