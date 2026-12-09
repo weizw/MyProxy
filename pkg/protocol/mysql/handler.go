@@ -1198,6 +1198,19 @@ func (ch *ConnectionHandler) buildMySQLResult(rows pgx.Rows, binary bool) (*mysq
 			// Keep Charset = 33 (UTF-8) as set by BuildSimpleResultset for string values
 			// DO NOT override to 63 (binary) - that prevents MySQL client from parsing time strings
 			resultset.Fields[i].ColumnLength = 8 // "HH:MM:SS"
+
+		case 21: // SMALLINT (migrated MySQL TINYINT columns)
+			// MySQL ORM entities map tinyint columns to System.Boolean.
+			// Connector/NET parses boolean fields from TINY columns
+			// ("1"/"0" → true/false); a SHORT-typed field makes the .NET
+			// driver hand the raw number to Boolean.Parse and die with
+			// "Input string was not in a correct format" (observed in
+			// TD.Merchants Login). Real MySQL serves tinyint as TINY too,
+			// so this matches the source semantics for migrated columns
+			// while numeric fidelity is kept (values still travel as
+			// 1/0/... integers, which every connector accepts for TINY).
+			resultset.Fields[i].Type = mysql.MYSQL_TYPE_TINY
+			resultset.Fields[i].ColumnLength = 4 // display width, like tinyint(4)
 		}
 	}
 
