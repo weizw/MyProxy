@@ -195,16 +195,24 @@ func (g *PGGenerator) PostProcess(sql string) string {
 	// Examples: _UTF8MB4'text', _UTF8'text', _LATIN1'text', etc.
 	sql = g.removeCharsetPrefixes(sql)
 
+	// Translate MySQL time functions PG lacks (UTC_TIMESTAMP, TIMEDIFF,
+	// TIMESTAMPDIFF). MySql.Data (Connector/NET) probes the server
+	// timezone on every connection open with these.
+	sql = g.convertTimezoneFunctions(sql)
+
+	// Normalize .NET client parameter syntax to PG $n placeholders.
+	// MySql.Data (Connector/NET) does not use real server-side prepared
+	// statements: NPoco generates `SET col=@0` style named parameters and
+	// the driver leaves them in the SQL text. PostgreSQL rejects `=@`
+	// with a syntax error. Both `@0` positional and `@new` named forms
+	// are renumbered to $n.
+	sql = g.convertDotNetParams(sql)
+
 	// Normalize bare TRUE/FALSE literals to 1/0 (MySQL has no boolean
 	// type: TRUE/FALSE are integer aliases). PostgreSQL's true/false are
 	// booleans, so `smallint_col=true` fails with
 	// `operator does not exist: smallint = boolean`.
 	sql = g.convertBooleanLiterals(sql)
-
-	// Translate MySQL time functions PG lacks (UTC_TIMESTAMP, TIMEDIFF,
-	// TIMESTAMPDIFF). MySql.Data (Connector/NET) probes the server
-	// timezone on every connection open with these.
-	sql = g.convertTimezoneFunctions(sql)
 
 	// Convert MySQL binary write syntax (0x literals, UNHEX(), HEX())
 	// to PostgreSQL bytea equivalents.
@@ -1671,6 +1679,123 @@ func (g *PGGenerator) convertBinaryLiterals(sql string) string {
 		i++
 	}
 	return out.String()
+}
+
+// dotNetParamPattern matches a .NET client parameter reference at the
+// start of s. Two forms, quoted form FIRST (alternation is ordered):
+//   - @"name": the TiDB parser round-trips user-variable-style references
+//     (SET x=@0) into quoted form (x=@"0") during RestoreSQL, so the full
+//     AST pipeline always surfaces this form;
+//   - @name / @0: raw-text form (PostProcess-only clients, fallback).
+var dotNetParamPattern = regexp.MustCompile(`@(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*|\d+))`)
+
+// convertDotNetParams renumbers .NET client parameters to PG $n
+// placeholders. MySql.Data (Connector/NET) does not use server-side
+// prepared statements: NPoco emits `SET col=@0` / `SET col=@new` and the
+// driver leaves them in the SQL text; after the TiDB AST round-trip they
+// surface as @"0". PostgreSQL rejects the form with `syntax error at or
+// near "=@"`.
+//
+// Parameters are renumbered in first-appearance order across the whole
+// statement (named parameters referenced twice share one $n). String
+// literals, quoted identifiers, and @@variable references are untouched.
+// Question-mark placeholders are NOT handled here: the rewriter's
+// convertPlaceholders pass runs after PostProcess and owns `?` (so a
+// mixed `?, @0` statement numbers them independently).
+func (g *PGGenerator) convertDotNetParams(sql string) string {
+	// Collect first-appearance order over non-string regions.
+	order := make(map[string]int)
+	assign := func(name string) int {
+		if idx, ok := order[name]; ok {
+			return idx
+		}
+		idx := len(order) + 1
+		order[name] = idx
+		return idx
+	}
+
+	var b strings.Builder
+	b.Grow(len(sql))
+	n := len(sql)
+	i := 0
+	for i < n {
+		// Copy string literals verbatim (MySQL rules: \-escapes, '' doubling).
+		if sql[i] == '\'' {
+			end := i + 1
+			for end < n {
+				if sql[end] == '\\' && end+1 < n {
+					end += 2
+					continue
+				}
+				if sql[end] == '\'' {
+					if end+1 < n && sql[end+1] == '\'' {
+						end += 2
+						continue
+					}
+					end++
+					break
+				}
+				end++
+			}
+			if end > n {
+				end = n
+			}
+			b.WriteString(sql[i:end])
+			i = end
+			continue
+		}
+
+		// @@var is a MySQL system-variable reference, not a parameter.
+		// Checked BEFORE the quoted-identifier skip: the @"0" parameter
+		// form starts with @, not ", so the @ branch below must win over
+		// the " skip; but @@version must not be mistaken for a parameter.
+		if sql[i] == '@' && i+1 < n && sql[i+1] == '@' {
+			b.WriteString(sql[i : i+2])
+			i += 2
+			continue
+		}
+
+		if sql[i] == '@' {
+			if m := dotNetParamPattern.FindStringSubmatch(sql[i:]); m != nil {
+				name := m[1]
+				if name == "" {
+					name = m[2]
+				}
+				idx := assign(name)
+				b.WriteString("$" + itoaLocal(idx))
+				i += len(m[0])
+				continue
+			}
+		}
+
+		// Copy quoted identifiers verbatim (only reachable when not part
+		// of a parameter: the @ branch above consumed @"name" already).
+		if sql[i] == '"' {
+			end := i + 1
+			for end < n && sql[end] != '"' {
+				end++
+			}
+			if end < n {
+				end++
+			}
+			b.WriteString(sql[i:end])
+			i = end
+			continue
+		}
+
+		b.WriteByte(sql[i])
+		i++
+	}
+	return b.String()
+}
+
+// itoaLocal renders a small positive integer without importing strconv
+// here (strconv is fine; kept local for symmetry with other helpers).
+func itoaLocal(n int) string {
+	if n < 10 {
+		return string(rune('0' + n))
+	}
+	return itoaLocal(n/10) + string(rune('0'+n%10))
 }
 
 // utcTimestampPattern matches the bare function call UTC_TIMESTAMP()
