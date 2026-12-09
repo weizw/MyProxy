@@ -262,7 +262,7 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 	query = mapper.StripCurrentDatabasePrefix(query, ch.session.Database)
 
 	if ch.handler.rewriter.IsShowStatement(query) {
-		return ch.handleShowCommand(ctx, query)
+		return ch.handleShowCommand(ctx, query, startTime)
 	}
 
 	if ch.handler.rewriter.IsSetStatement(query) {
@@ -1231,15 +1231,33 @@ func (ch *ConnectionHandler) buildMySQLResult(rows pgx.Rows, binary bool) (*mysq
 	return result, nil
 }
 
-func (ch *ConnectionHandler) handleShowCommand(ctx context.Context, query string) (*mysql.Result, error) {
+// handleShowCommand executes a SHOW command via the emulator. It logs the
+// query and result: SHOW traffic was previously invisible in the proxy
+// logs, hiding the connection-setup queries of MySql.Data 8.x (its
+// LoadCharacterSets runs SHOW CHARACTER SET / SHOW COLLATION; the driver
+// crashed parsing the response while the logs showed nothing between the
+// TIMEDIFF probe and the connection death).
+func (ch *ConnectionHandler) handleShowCommand(ctx context.Context, query string, startTime time.Time) (*mysql.Result, error) {
 	rows, err := ch.handler.showEmulator.HandleShowCommand(ctx, ch.pgConn, query)
 	if err != nil {
+		ch.handler.logger.LogError(ch.session.ID, ch.session.User, ch.session.ClientAddr, "show", err)
 		return nil, err
 	}
 	defer rows.Close()
 
 	// Use Text Protocol for SHOW commands
-	return ch.buildMySQLResult(rows, false)
+	result, err := ch.buildMySQLResult(rows, false)
+	if err != nil {
+		return nil, err
+	}
+
+	rowCount := int64(0)
+	if result.Resultset != nil {
+		rowCount = int64(len(result.Resultset.RowDatas))
+	}
+	ch.handler.logger.LogQuery(ch.session.ID, ch.session.User, ch.session.ClientAddr,
+		query, time.Since(startTime).Seconds(), rowCount, nil)
+	return result, nil
 }
 
 // handleShowTablesCommand executes SHOW [FULL] TABLES / SHOW TABLE STATUS,
