@@ -1018,33 +1018,35 @@ func (ch *ConnectionHandler) buildMySQLResult(rows pgx.Rows, binary bool) (*mysq
 			case string:
 				// Check if this is a timestamp string in ISO 8601 or other timestamp formats
 				// pgx with Simple Query Protocol may return timestamps as strings
-				var t time.Time
-				var parsed bool
-				// Try RFC3339 (e.g., "2024-12-25T23:30:45Z")
+				// Try RFC3339 (e.g., "2024-12-25T23:30:45Z") — carries a real
+				// offset (timestamptz), so render in local time like MySQL's
+				// session display.
 				if parsedTime, err := time.Parse(time.RFC3339, val); err == nil {
-					t = parsedTime
-					parsed = true
+					row[i] = parsedTime.In(time.Local).Format("2006-01-02 15:04:05")
 				} else if parsedTime, err := time.Parse("2006-01-02T15:04:05", val); err == nil {
-					// ISO 8601 without timezone
-					t = parsedTime
-					parsed = true
-				}
-
-				if parsed {
-					// Convert to MySQL datetime format in local timezone
-					row[i] = t.In(time.Local).Format("2006-01-02 15:04:05")
+					// Bare ISO 8601 (timestamp without time zone): the wall
+					// clock IS the stored value — render as-is; converting to
+					// local would shift it by the local offset.
+					row[i] = parsedTime.Format("2006-01-02 15:04:05")
 				} else {
 					row[i] = val
 				}
 			case []byte:
 				row[i] = val
 			case time.Time:
-				// Convert time.Time to MySQL datetime string format
-				// FormatTextValue doesn't support time.Time, so we must convert to string
-				// Convert to local timezone to match MySQL's NOW() behavior
-				localTime := val.In(time.Local)
-				// Format as "YYYY-MM-DD HH:MM:SS" for DATETIME/TIMESTAMP fields
-				row[i] = localTime.Format("2006-01-02 15:04:05")
+				// FormatTextValue doesn't support time.Time, so convert to
+				// a string. `timestamp without time zone` (OID 1114) must
+				// render exactly as stored: pgx decodes it as a UTC-located
+				// time whose wall clock IS the stored value, so .In(time.Local)
+				// shifts it by the local offset (+8h was observed vs the
+				// source MySQL row). Timezone-aware types (timestamptz, OID
+				// 1184) keep the local rendering, matching MySQL's
+				// session-timezone display behavior.
+				if i < len(fieldDescs) && fieldDescs[i].DataTypeOID == 1114 {
+					row[i] = val.Format("2006-01-02 15:04:05")
+				} else {
+					row[i] = val.In(time.Local).Format("2006-01-02 15:04:05")
+				}
 			case bool:
 				// Convert bool to int for MySQL
 				if val {
@@ -1083,6 +1085,19 @@ func (ch *ConnectionHandler) buildMySQLResult(rows pgx.Rows, binary bool) (*mysq
 					minutes := (totalSeconds % 3600) / 60
 					seconds := totalSeconds % 60
 					row[i] = fmt.Sprintf("%02d:%02d:%02d", hours, minutes, seconds)
+				}
+			case pgtype.Interval:
+				// TIMEDIFF and other interval-producing expressions must
+				// reach the client as MySQL TIME strings. MySql.Data's
+				// Driver.GetTimeZoneOffset int.Parse()es this on every
+				// physical connect; the previous default-branch
+				// Sprintf("%v") sent the struct literal
+				// "{28800000000 0 0}" and crashed it with FormatException
+				// (observed in TD.Merchants Login).
+				if !val.Valid {
+					row[i] = nil
+				} else {
+					row[i] = formatInterval(val)
 				}
 			default:
 				// For any other types, convert to string
@@ -1199,18 +1214,12 @@ func (ch *ConnectionHandler) buildMySQLResult(rows pgx.Rows, binary bool) (*mysq
 			// DO NOT override to 63 (binary) - that prevents MySQL client from parsing time strings
 			resultset.Fields[i].ColumnLength = 8 // "HH:MM:SS"
 
-		case 21: // SMALLINT (migrated MySQL TINYINT columns)
-			// MySQL ORM entities map tinyint columns to System.Boolean.
-			// Connector/NET parses boolean fields from TINY columns
-			// ("1"/"0" → true/false); a SHORT-typed field makes the .NET
-			// driver hand the raw number to Boolean.Parse and die with
-			// "Input string was not in a correct format" (observed in
-			// TD.Merchants Login). Real MySQL serves tinyint as TINY too,
-			// so this matches the source semantics for migrated columns
-			// while numeric fidelity is kept (values still travel as
-			// 1/0/... integers, which every connector accepts for TINY).
-			resultset.Fields[i].Type = mysql.MYSQL_TYPE_TINY
-			resultset.Fields[i].ColumnLength = 4 // display width, like tinyint(4)
+		case 1186: // INTERVAL (TIMEDIFF results)
+			// TIMEDIFF() rewrites produce intervals; the value is rendered
+			// as a MySQL TIME string (see formatInterval), so the field
+			// metadata must agree (MySql.Data GetTimeZoneOffset parses it).
+			resultset.Fields[i].Type = mysql.MYSQL_TYPE_TIME
+			resultset.Fields[i].ColumnLength = 10 // "[-]HH:MM:SS"
 		}
 	}
 
