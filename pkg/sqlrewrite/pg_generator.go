@@ -195,6 +195,12 @@ func (g *PGGenerator) PostProcess(sql string) string {
 	// Examples: _UTF8MB4'text', _UTF8'text', _LATIN1'text', etc.
 	sql = g.removeCharsetPrefixes(sql)
 
+	// Normalize bare TRUE/FALSE literals to 1/0 (MySQL has no boolean
+	// type: TRUE/FALSE are integer aliases). PostgreSQL's true/false are
+	// booleans, so `smallint_col=true` fails with
+	// `operator does not exist: smallint = boolean`.
+	sql = g.convertBooleanLiterals(sql)
+
 	// Convert MySQL binary write syntax (0x literals, UNHEX(), HEX())
 	// to PostgreSQL bytea equivalents.
 	sql = g.convertBinaryLiterals(sql)
@@ -271,6 +277,81 @@ func (g *PGGenerator) PostProcess(sql string) string {
 	// Note: This is already handled at AST level, this is just a backup
 
 	return sql
+}
+
+// convertBooleanLiterals rewrites bare TRUE/FALSE literals to 1/0. MySQL
+// defines TRUE and FALSE as aliases for the integer literals 1 and 0 (it
+// has no boolean type), so clients write `WHERE active=true` against
+// tinyint columns; after migration those columns are smallint, and
+// PostgreSQL's `true` is a real boolean — `smallint = boolean` has no
+// operator. String literals ('...') and quoted identifiers ("...") are
+// left untouched, as are identifiers merely containing the words.
+func (g *PGGenerator) convertBooleanLiterals(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+
+	inSingle, inDouble := false, false
+	i := 0
+	for i < len(sql) {
+		ch := sql[i]
+
+		// Track string literals and quoted identifiers so their contents
+		// are never rewritten. SQL-standard '' doubling toggles the state
+		// twice, ending back inside/outside correctly.
+		switch {
+		case ch == '\'' && !inDouble:
+			inSingle = !inSingle
+			b.WriteByte(ch)
+			i++
+			continue
+		case ch == '"' && !inSingle:
+			inDouble = !inDouble
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+
+		if !inSingle && !inDouble {
+			// A bare word must start at a word boundary.
+			if i == 0 || !isWordByte(sql[i-1]) {
+				if repl, n := matchBoolLiteral(sql[i:]); n > 0 {
+					// And end at a word boundary (next byte must not be a
+					// word char or a quote continuing an identifier).
+					if i+n >= len(sql) || (!isWordByte(sql[i+n]) && sql[i+n] != '"') {
+						b.WriteString(repl)
+						i += n
+						continue
+					}
+				}
+			}
+		}
+
+		b.WriteByte(ch)
+		i++
+	}
+
+	return b.String()
+}
+
+// matchBoolLiteral reports whether s starts with the bare literal TRUE or
+// FALSE (case-insensitive), returning the 1/0 replacement and the consumed
+// length (0 when no match).
+func matchBoolLiteral(s string) (repl string, n int) {
+	if len(s) >= 4 {
+		if strings.EqualFold(s[:4], "true") {
+			return "1", 4
+		}
+	}
+	if len(s) >= 5 {
+		if strings.EqualFold(s[:5], "false") {
+			return "0", 5
+		}
+	}
+	return "", 0
+}
+
+func isWordByte(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 // convertIFFunction converts MySQL IF(cond, true_val, false_val) to PostgreSQL CASE WHEN cond THEN true_val ELSE false_val END
@@ -1331,7 +1412,24 @@ func (g *PGGenerator) removeTableOptions(sql string) string {
 // convertTypes converts MySQL type names to PostgreSQL equivalents
 // NOTE: Most type conversions are now handled at AST level in ast_visitor.go
 // This function only handles types that don't have naming ambiguity issues
+//
+// It is gated to DDL statements (CREATE/ALTER TABLE): bare type names are
+// only syntactically valid in column definitions, and MySQL identifiers
+// collide with type keywords — a SELECT list may contain a column named
+// `json` or `blob` (Azkaban's project_flows does), which whole-word
+// replacement would rewrite into jsonb/bytea and break the query with
+// `column "jsonb" does not exist`.
+//
+// Residual known edge (accepted): a DDL column literally named `json`
+// (`CREATE TABLE t (json INT)`) is still rewritten at this string level.
+// Runtime DDL from migrated apps is rare; the AST pipeline owns CREATE
+// TABLE type conversion in the normal path.
 func (g *PGGenerator) convertTypes(sql string) string {
+	trimmedUpper := strings.ToUpper(strings.TrimSpace(sql))
+	if !strings.HasPrefix(trimmedUpper, "CREATE TABLE") && !strings.HasPrefix(trimmedUpper, "ALTER TABLE") {
+		return sql
+	}
+
 	result := sql
 
 	// NOTE: The following conversions are now handled at AST level in visitCreateTable():
