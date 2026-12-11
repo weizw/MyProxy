@@ -26,6 +26,19 @@ func NewASTRewriter() *ASTRewriter {
 	}
 }
 
+// NewASTRewriterWithResolver creates an AST rewriter whose generator maps
+// quoted identifiers to the catalog's exact stored casing (see
+// PGGenerator.resolveIdentifierCase): the migration preserves camelCase
+// quoted names while MySQL clients freely mix identifier casing.
+func NewASTRewriterWithResolver(r IdentifierResolver) *ASTRewriter {
+	return &ASTRewriter{
+		parser:    parser.New(),
+		visitor:   NewASTVisitor(),
+		generator: NewPGGeneratorWithResolver(r),
+		enabled:   true,
+	}
+}
+
 // Rewrite rewrites MySQL SQL to PostgreSQL SQL
 // This is the main public API
 func (r *ASTRewriter) Rewrite(sql string) (result string, retErr error) {

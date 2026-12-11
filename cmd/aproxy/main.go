@@ -113,7 +113,15 @@ func main() {
 	}
 
 	sessionMgr := session.NewManager()
-	rewriter := sqlrewrite.NewRewriter(cfg.SQLRewrite.Enabled)
+
+	// Identifier-case resolver: the migration preserves camelCase quoted
+	// names ("CreateTime"), PostgreSQL matches quoted identifiers
+	// case-sensitively, and MySQL clients freely mix casing (A.STATUS,
+	// b.`Status`). The rewriter maps every quoted identifier to the
+	// catalog's exact stored casing, loaded once per database from
+	// pg_catalog/pg_namespace and cached.
+	identCache := mapper.NewIdentifierCaseCache()
+	rewriter := sqlrewrite.NewRewriterWithResolver(cfg.SQLRewrite.Enabled, identCache.Resolver(pgPool))
 
 	// Enable debug timing via environment variable APROXY_DEBUG_REWRITE_TIMING=1
 	// This helps identify slow SQL rewrites and validate the large SQL threshold

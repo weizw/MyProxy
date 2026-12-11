@@ -14,8 +14,9 @@ import (
 // PGGenerator generates PostgreSQL SQL
 // Generates PostgreSQL-compatible SQL statements based on converted AST
 type PGGenerator struct {
-	typeMapper       *TypeMapper
-	placeholderIndex int
+	typeMapper          *TypeMapper
+	placeholderIndex    int
+	identifierResolver  IdentifierResolver
 }
 
 // NewPGGenerator creates a new PostgreSQL SQL generator
@@ -24,6 +25,15 @@ func NewPGGenerator() *PGGenerator {
 		typeMapper:       NewTypeMapper(),
 		placeholderIndex: 0,
 	}
+}
+
+// NewPGGeneratorWithResolver creates a generator that rewrites quoted
+// identifiers to the catalog's exact stored casing (see
+// resolveIdentifierCase).
+func NewPGGeneratorWithResolver(r IdentifierResolver) *PGGenerator {
+	g := NewPGGenerator()
+	g.identifierResolver = r
+	return g
 }
 
 // Generate generates PostgreSQL SQL from AST
@@ -51,17 +61,20 @@ func (g *PGGenerator) createPGRestoreCtx(sb *strings.Builder) *format.RestoreCtx
 	// Use PostgreSQL compatible flags
 	// RestoreTiDBSpecialComment - Remove TiDB special comments
 	// RestoreStringWithoutCharset - Remove charset declarations
-	// RestoreNameBackQuotes - Use double quotes instead of backticks
-	// RestoreNameLowercase - Restore identifiers lowercased: PostgreSQL
-	//   matches QUOTED identifiers case-sensitively and the TiDB restore
-	//   quotes everything ("a"."STATUS"), while MySQL lookups are
-	//   case-insensitive and clients freely mix casing. The migrated
-	//   schema stores unquoted (→lowercased) names, so folding the
-	//   restore output to lowercase makes every client casing match.
+	// RestoreNameBackQuotes - Use double quotes instead of backticks.
+	// NOTE: identifier case-folding is deliberately NOT done here. The
+	// TiDB WriteName cannot distinguish client-backtick-quoted identifiers
+	// (whose case the user wants preserved) from bare ones — the quote
+	// information is lost at parse time. Case-folding happens in
+	// PostProcess (see convertIdentifierCase), which runs after the
+	// backtick→double-quote conversion and can see which identifiers the
+	// client actually quoted… but since MySQL backticks carry no
+	// case-promise either, the convention here is: fold EVERYTHING, per
+	// the all-lowercase migrated schema. (If a schema ever stores
+	// quoted mixed-case names, this is the spot to revisit.)
 	flags := format.RestoreStringSingleQuotes |
 		format.RestoreKeyWordUppercase |
-		format.RestoreNameBackQuotes |
-		format.RestoreNameLowercase
+		format.RestoreNameBackQuotes
 
 	ctx := format.NewRestoreCtx(flags, sb)
 
@@ -279,6 +292,15 @@ func (g *PGGenerator) PostProcess(sql string) string {
 	// Convert MySQL LIMIT syntax to PostgreSQL syntax
 	// MySQL: LIMIT offset, count → PostgreSQL: LIMIT count OFFSET offset
 	sql = g.convertLimitSyntax(sql)
+
+	// Identifier case: the migration preserves camelCase quoted names
+	// (merchants_info stores "CreateTime", "Status"), while MySQL lookups
+	// are case-insensitive and clients freely mix casing (A.STATUS,
+	// b.`Status`, merchants_info.CreateTime). The rewriter receives a
+	// case-aware resolver from the handler (NewPGGeneratorWithResolver)
+	// and rewrites every quoted identifier to the catalog's exact stored
+	// casing; without a resolver identifiers pass through unchanged.
+	sql = g.resolveIdentifierCase(sql)
 
 	// Convert MySQL's Chinese-collation ordering (TD.SDK OrderByGBK:
 	// `CONVERT(col USING gbk) COLLATE gbk_chinese_ci`) to PostgreSQL's
@@ -2200,6 +2222,73 @@ func skipQuotedIdent(sql string, i int) int {
 
 func isSpaceByte(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// IdentifierResolver maps a lowercased identifier to the catalog's exact
+// stored casing. ok=false means the name is unknown (or ambiguous across
+// tables): the caller keeps the client's casing verbatim. The handler
+// builds one from pg_catalog (mapper.IdentifierCaseCache); deployments
+// without a pool pass nil.
+type IdentifierResolver func(lowercased string) (exact string, ok bool)
+
+// lowerASCII lowercases ASCII letters only (identifiers in this pipeline
+// are ASCII; non-ASCII bytes pass through).
+func lowerASCII(s string) string {
+	b := []byte(s)
+	for i := range b {
+		if b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] += 32
+		}
+	}
+	return string(b)
+}
+
+// resolveIdentifierCase rewrites every double-quoted identifier to the
+// catalog's stored casing. The migration preserves camelCase quoted names
+// ("CreateTime", "Status"), PostgreSQL matches quoted identifiers
+// case-sensitively, and MySQL clients freely mix casing (A.STATUS,
+// b.`Status`, merchants_info.CreateTime all target the same column) — so
+// the only casing that always matches is the one the catalog actually
+// stores. Without a resolver (unit tests, parse failures) identifiers pass
+// through unchanged. String literals are never touched.
+func (g *PGGenerator) resolveIdentifierCase(sql string) string {
+	if g.identifierResolver == nil {
+		return sql
+	}
+
+	// Fast path: no quoted identifier containing an uppercase letter and
+	// no unquoted-candidate mismatch risk — identifiers already exact.
+	// (Cheap check: any double quote at all requires the resolver pass,
+	// because lowercase-looking client names may store camelCase.)
+	if !strings.Contains(sql, `"`) {
+		return sql
+	}
+
+	var b strings.Builder
+	b.Grow(len(sql))
+	n := len(sql)
+	i := 0
+	for i < n {
+		switch sql[i] {
+		case '\'':
+			end := skipSQLString(sql, i)
+			b.WriteString(sql[i:end])
+			i = end
+		case '"':
+			end := skipQuotedIdent(sql, i)
+			ident := sql[i+1 : end-1]
+			if exact, ok := g.identifierResolver(lowerASCII(ident)); ok {
+				b.WriteString(`"` + exact + `"`)
+			} else {
+				b.WriteString(sql[i:end]) // unknown name: keep as written
+			}
+			i = end
+		default:
+			b.WriteByte(sql[i])
+			i++
+		}
+	}
+	return b.String()
 }
 
 // utcTimestampPattern matches the bare function call UTC_TIMESTAMP()

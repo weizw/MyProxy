@@ -7,18 +7,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// MySQL identifiers are case-insensitive for lookups (and with
-// lower_case_table_names=1 even normalized at creation); PostgreSQL folds
-// unquoted identifiers to lowercase but matches QUOTED identifiers
-// case-sensitively. The TiDB RestoreSQL quotes every identifier
-// ("a"."STATUS"), so a client query written with different casing than
-// the stored column (a.STATUS vs stored Status) dies with
-// `column "a.status" does not exist`-family errors. Restoring identifiers
-// LOWERCASE makes the emitted SQL match PG's all-lowercase storage, which
-// the migrated schema uses (created unquoted).
+// MySQL identifier lookups are case-insensitive; PostgreSQL matches QUOTED
+// identifiers case-sensitively, and the migrated schema PRESERVES camelCase
+// ("CreateTime", "Status" stored with case). The only casing that always
+// matches every client spelling (A.STATUS, b.`Status`, ...CreateTime) is
+// the catalog's own — so the rewriter maps quoted identifiers to the
+// stored casing via an IdentifierResolver (NewRewriterWithResolver).
+// Without a resolver (unit tests, no-pool deployments) identifiers pass
+// through unchanged.
 
-func TestRewrite_IdentifierCaseFolding(t *testing.T) {
-	r := NewRewriter(true)
+func TestRewrite_IdentifierCaseResolution(t *testing.T) {
+	// Catalog stores: merchants_info(status, "CreateTime", AppName), t(Status)
+	resolver := func(lowercased string) (string, bool) {
+		m := map[string]string{
+			"status":        "Status",
+			"createtime":    "CreateTime",
+			"appname":       "AppName",
+			"merchants_info": "merchants_info",
+			"t":             "t",
+		}
+		v, ok := m[lowercased]
+		return v, ok
+	}
+	r := NewRewriterWithResolver(true, resolver)
 
 	testCases := []struct {
 		name string
@@ -26,29 +37,34 @@ func TestRewrite_IdentifierCaseFolding(t *testing.T) {
 		want string
 	}{
 		{
-			"mixed-case column in where (TD.Merchants live shape)",
-			"SELECT * FROM merchants_info WHERE merchants_info.Status = 1",
-			`SELECT * FROM "merchants_info" WHERE "merchants_info"."status"=1`,
+			"uppercase client spelling maps to stored camelCase",
+			"SELECT A.STATUS FROM merchants_info A WHERE A.ID = 1",
+			`SELECT "a"."Status" FROM "merchants_info" AS "a" WHERE "a"."id"=1`,
 		},
 		{
-			"uppercase column alias",
-			"SELECT AppName, CreateTime RelationTime FROM merchants_info",
-			`SELECT "appname","createtime" AS "relationtime" FROM "merchants_info"`,
+			"client-exact camelCase stays exact",
+			"SELECT merchants_info.CreateTime FROM merchants_info",
+			`SELECT "merchants_info"."CreateTime" FROM "merchants_info"`,
 		},
 		{
-			"table and column both uppercase",
-			"SELECT A.STATUS FROM T A WHERE A.ID = 1",
-			`SELECT "a"."status" FROM "t" AS "a" WHERE "a"."id"=1`,
+			"lowercase client spelling maps up to stored case",
+			"SELECT appname FROM merchants_info WHERE status = 1",
+			`SELECT "AppName" FROM "merchants_info" WHERE "Status"=1`,
+		},
+		{
+			"backtick-quoted mixed case resolves via catalog",
+			"SELECT b.`Status` FROM t b",
+			`SELECT "b"."Status" FROM "t" AS "b"`,
+		},
+		{
+			"unknown identifier kept as written",
+			"SELECT NoSuchColumn FROM merchants_info",
+			`SELECT "NoSuchColumn" FROM "merchants_info"`,
 		},
 		{
 			"string literal contents untouched",
-			"SELECT 'MixedCase Value' FROM merchants_info WHERE Status = 1",
-			`SELECT 'MixedCase Value' FROM "merchants_info" WHERE "status"=1`,
-		},
-		{
-			"column named with camelcase stays lowercase-quoted",
-			"SELECT IsBindMobile, IsNeedVerifyCode FROM merchants_user",
-			`SELECT "isbindmobile","isneedverifycode" FROM "merchants_user"`,
+			"SELECT 'Keep THIS Case' FROM merchants_info",
+			`SELECT 'Keep THIS Case' FROM "merchants_info"`,
 		},
 	}
 
@@ -59,4 +75,14 @@ func TestRewrite_IdentifierCaseFolding(t *testing.T) {
 			assert.Equal(t, tc.want, pgSQL)
 		})
 	}
+}
+
+// Without a resolver, identifiers keep the client's casing verbatim
+// (backwards-compatible behavior for no-pool deployments and unit tests).
+func TestRewrite_IdentifierCaseNoResolver(t *testing.T) {
+	r := NewRewriter(true)
+
+	pgSQL, err := r.Rewrite("SELECT A.STATUS FROM merchants_info A")
+	require.NoError(t, err)
+	assert.Contains(t, pgSQL, `"A"."STATUS"`)
 }

@@ -27,6 +27,19 @@ func NewRewriter(enabled bool) *Rewriter {
 	}
 }
 
+// NewRewriterWithResolver creates a rewriter whose generator maps quoted
+// identifiers to the catalog's exact stored casing (see
+// PGGenerator.resolveIdentifierCase).
+func NewRewriterWithResolver(enabled bool, r IdentifierResolver) *Rewriter {
+	return &Rewriter{
+		enabled:             enabled,
+		astRewriter:         NewASTRewriterWithResolver(r),
+		unsupportedDetector: NewUnsupportedDetector(),
+		debugTiming:         false,
+		slowThreshold:       100 * time.Millisecond,
+	}
+}
+
 // EnableDebugTiming enables timing logs for debugging performance
 func (r *Rewriter) EnableDebugTiming(threshold time.Duration) {
 	r.debugTiming = true
