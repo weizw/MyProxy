@@ -200,6 +200,15 @@ func (g *PGGenerator) PostProcess(sql string) string {
 	// timezone on every connection open with these.
 	sql = g.convertTimezoneFunctions(sql)
 
+	// MySql.Data renders null parameters as a bare `@NULL` token (MySQL
+	// accepts it; PostgreSQL does not) and DateTime parameters as
+	// `timestamp('...')` (timestamp is a type name in PostgreSQL, not a
+	// function — the statement died at the string literal following it).
+	// MUST run before convertDotNetParams: the parameter renumberer
+	// otherwise treats the bare @NULL as a named parameter and turns it
+	// into an unbound $n placeholder.
+	sql = g.convertDotNetNullAndTimestamp(sql)
+
 	// Normalize .NET client parameter syntax to PG $n placeholders.
 	// MySql.Data (Connector/NET) does not use real server-side prepared
 	// statements: NPoco generates `SET col=@0` style named parameters and
@@ -1796,6 +1805,92 @@ func itoaLocal(n int) string {
 		return string(rune('0' + n))
 	}
 	return itoaLocal(n/10) + string(rune('0'+n%10))
+}
+
+// dotNetTimestampFuncPattern matches MySql.Data's DateTime parameter
+// rendering `timestamp('...')` (case-insensitive) at the start of s; the
+// caller enforces the word boundary. PostgreSQL parses `timestamp` as a
+// type name, so the call form is a syntax error there.
+var dotNetTimestampFuncPattern = regexp.MustCompile(`(?i)^timestamp\s*\(\s*'([^']*)'\s*\)`)
+
+// convertDotNetNullAndTimestamp fixes two MySql.Data (Connector/NET) text
+// renderings inside one string-aware scan (MySQL string rules: \-escapes
+// and '' doubling; string interiors are never rewritten):
+//
+//	`col` = @NULL   ->  `col` = NULL     (bare null-parameter token)
+//	timestamp('..') ->  '..'::timestamp  (DateTime parameter; `timestamp`
+//	                                    is a type name in PostgreSQL)
+func (g *PGGenerator) convertDotNetNullAndTimestamp(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	n := len(sql)
+	i := 0
+	for i < n {
+		// Copy string literals verbatim.
+		if sql[i] == '\'' {
+			end := i + 1
+			for end < n {
+				if sql[end] == '\\' && end+1 < n {
+					end += 2
+					continue
+				}
+				if sql[end] == '\'' {
+					if end+1 < n && sql[end+1] == '\'' {
+						end += 2
+						continue
+					}
+					end++
+					break
+				}
+				end++
+			}
+			if end > n {
+				end = n
+			}
+			b.WriteString(sql[i:end])
+			i = end
+			continue
+		}
+
+		// Bare @NULL or the TiDB-restored quoted form @"NULL" (the AST
+		// round-trip rewrites user-variable-style tokens to the quoted
+		// form, exactly like @0 → @"0"): both are MySql.Data's null
+		// parameter rendering, not a parameter reference. Word boundary
+		// before; the following char must not extend the token.
+		if sql[i] == '@' && i+5 <= n {
+			if strings.EqualFold(sql[i:i+5], "@NULL") {
+				if (i == 0 || !isWordByte(sql[i-1])) &&
+					(i+5 >= n || (sql[i+5] != '"' && !isWordByte(sql[i+5]))) {
+					b.WriteString("NULL")
+					i += 5
+					continue
+				}
+			}
+			// Quoted form @"NULL" (case-insensitive).
+			if sql[i+1] == '"' && i+7 <= n && strings.EqualFold(sql[i+2:i+6], "NULL") && sql[i+6] == '"' {
+				if i == 0 || !isWordByte(sql[i-1]) {
+					b.WriteString("NULL")
+					i += 7
+					continue
+				}
+			}
+		}
+
+		// timestamp('...') -> '...'::timestamp. Word boundary before
+		// (`"LastTime" = timestamp(...)` has a space, but `Mytimestamp(`
+		// must not match).
+		if (sql[i] == 't' || sql[i] == 'T') && (i == 0 || !isWordByte(sql[i-1])) {
+			if m := dotNetTimestampFuncPattern.FindStringSubmatch(sql[i:]); m != nil {
+				b.WriteString(`'` + m[1] + `'::timestamp`)
+				i += len(m[0])
+				continue
+			}
+		}
+
+		b.WriteByte(sql[i])
+		i++
+	}
+	return b.String()
 }
 
 // utcTimestampPattern matches the bare function call UTC_TIMESTAMP()

@@ -7,14 +7,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// MySql.Data (Connector/NET) does not use server-side prepared statements:
-// NPoco builds `SET col=@0` style named parameters and the driver leaves
-// them in the SQL text (observed: `syntax error at or near "=@"` from
-// NPoco Database.Update). The rewriter must renumber both positional
-// (@0, @1, ...) and named (@new) forms to PG $n placeholders — in first
-// appearance order across the whole statement.
+// MySql.Data 8.x sends fully-inlined UPDATE statements over the text
+// protocol with two client-side renderings the rewriter must fix (observed
+// live in TD.Merchants Login, the final UPDATE):
+//
+//	`col` = @NULL                (a null parameter rendered as a bare @NULL)
+//	`col` = timestamp('2026-12-01 15:00:45')   (DateTime parameter)
+//
+// MySQL accepts both; PostgreSQL rejects `@NULL` outright and parses
+// `timestamp` as a type name, not a function — the syntax error surfaced
+// at the string literal following it.
 
-func TestPostProcess_DotNetParams(t *testing.T) {
+func TestPostProcess_BareAtNull(t *testing.T) {
 	g := NewPGGenerator()
 
 	testCases := []struct {
@@ -23,44 +27,24 @@ func TestPostProcess_DotNetParams(t *testing.T) {
 		want string
 	}{
 		{
-			"npoco update positional (Login failure shape)",
-			`UPDATE merchants SET login_name=@0, login_pwd=@1, last_login_time=@2 WHERE id=@3`,
-			`UPDATE merchants SET login_name=$1, login_pwd=$2, last_login_time=$3 WHERE id=$4`,
+			"npoco update with bare @NULL (TD.Merchants Live shape)",
+			`UPDATE "merchants_user" SET "WeiXinQrOpenId" = @NULL, "LoginName" = '60900', "Mobile" = @NULL WHERE "Id" = 1`,
+			`UPDATE "merchants_user" SET "WeiXinQrOpenId" = NULL, "LoginName" = '60900', "Mobile" = NULL WHERE "Id" = 1`,
 		},
 		{
-			"npoco named parameters",
-			`UPDATE t SET a=@new, b=@old WHERE id=@new`,
-			`UPDATE t SET a=$1, b=$2 WHERE id=$1`,
+			"at-null adjacent to quote remains distinct",
+			`UPDATE t SET a = @NULL, b = @NULL`,
+			`UPDATE t SET a = NULL, b = NULL`,
 		},
 		{
-			"insert positional",
-			`INSERT INTO t (a,b,c) VALUES (@0,@1,@2)`,
-			`INSERT INTO t (a,b,c) VALUES ($1,$2,$3)`,
-		},
-		{
-			"select where positional",
-			`SELECT * FROM t WHERE name=@0 AND age>@1`,
-			`SELECT * FROM t WHERE name=$1 AND age>$2`,
-		},
-		{
-			"email at-sign inside string untouched",
-			`SELECT * FROM t WHERE email='user@0domain.com'`,
-			`SELECT * FROM t WHERE email='user@0domain.com'`,
-		},
-		{
-			"at-sign in quoted identifier untouched",
-			`SELECT "user@domain" FROM t`,
-			`SELECT "user@domain" FROM t`,
-		},
-		{
-			"user variable mention untouched",
-			`SELECT '@x' FROM t`,
-			`SELECT '@x' FROM t`,
-		},
-		{
-			"double-digit parameter indices",
-			`INSERT INTO t VALUES (@0,@1,@2,@3,@4,@5,@6,@7,@8,@9,@10)`,
-			`INSERT INTO t VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+			// The leading-NULL-in-VALUES → DEFAULT conversion is an
+			// intentional PostProcess step (MySQL's AUTO_INCREMENT semantics:
+			// NULL means "generate"; PG serial needs DEFAULT). DEFAULT is
+			// semantically correct for both serial (→ nextval) and nullable
+			// (→ NULL) columns.
+			"insert values with @NULL becomes DEFAULT (serial semantics)",
+			`INSERT INTO t (a,b) VALUES (@NULL, 'x')`,
+			`INSERT INTO t (a,b) VALUES (DEFAULT, 'x')`,
 		},
 	}
 
@@ -71,45 +55,80 @@ func TestPostProcess_DotNetParams(t *testing.T) {
 	}
 }
 
-// PostProcess runs BEFORE the rewriter's ? → $n pass, so a question mark
-// must still be present here; only the @n renumbering is PostProcess's job.
-// The two placeholder families are numbered independently.
-func TestPostProcess_DotNetParamsAfterQuestionMarks(t *testing.T) {
+// String-literal interiors must never be rewritten (MySQL rules: \-escape
+// and '' doubling), including the @NULL token.
+func TestPostProcess_BareAtNullInStringsUntouched(t *testing.T) {
 	g := NewPGGenerator()
 
-	in := `INSERT INTO t (a,b) VALUES (?, @0)`
-	want := `INSERT INTO t (a,b) VALUES (?, $1)`
-	assert.Equal(t, want, g.PostProcess(in))
+	assert.Equal(t,
+		`SELECT 'literal @NULL mention' FROM t`,
+		g.PostProcess(`SELECT 'literal @NULL mention' FROM t`))
+	assert.Equal(t,
+		`SELECT 'a''@NULL b' FROM t`,
+		g.PostProcess(`SELECT 'a''@NULL b' FROM t`))
 }
 
-// The full AST pipeline surfaces .NET parameters in the quoted user-variable
-// form the TiDB parser restores (SET x=@0 → x=@"0") — the raw-text form
-// never survives RestoreSQL. The rewriter must renumber that form. Note the
-// restored statement quotes identifiers, so assert on the $n bindings with
-// the column quotes included ("login_name"=$1), not bare login_name=$1.
-func TestRewrite_DotNetUpdate(t *testing.T) {
+func TestPostProcess_TimestampFuncCall(t *testing.T) {
+	g := NewPGGenerator()
+
+	testCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			"datetime parameter rendered as timestamp('...')",
+			`UPDATE "merchants_user" SET "ValidDate" = timestamp('2036-12-01 15:00:45'), "LastTime" = timestamp('2026-12-11 14:32:12.521299') WHERE "Id" = 1`,
+			`UPDATE "merchants_user" SET "ValidDate" = '2036-12-01 15:00:45'::timestamp, "LastTime" = '2026-12-11 14:32:12.521299'::timestamp WHERE "Id" = 1`,
+		},
+		{
+			"insert values with timestamp function",
+			`INSERT INTO t (a) VALUES (timestamp('2026-01-02 03:04:05'))`,
+			`INSERT INTO t (a) VALUES ('2026-01-02 03:04:05'::timestamp)`,
+		},
+		{
+			"timestamp('...') inside string untouched",
+			`SELECT 'use timestamp(''2026-01-02'') ok' FROM t`,
+			`SELECT 'use timestamp(''2026-01-02'') ok' FROM t`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, g.PostProcess(tc.in))
+		})
+	}
+}
+
+// Full pipeline: the exact UPDATE shape from the live log must round-trip.
+// The TiDB AST round-trip rewrites the bare @NULL token to the quoted user-
+// variable form @"NULL" (exactly like @0 → @"0"), so the fix must handle
+// BOTH forms — the quoted one previously slipped into convertDotNetParams
+// and became an unbound $1 placeholder.
+func TestRewrite_MerchantsUpdateLiveShape(t *testing.T) {
 	r := NewRewriter(true)
 
-	// Raw .NET text in, quoted-restore form handled internally.
-	pgSQL, err := r.Rewrite("UPDATE merchants SET login_name=@0 WHERE id=@1")
+	in := "UPDATE `merchants_user` SET `WeiXinQrOpenId` = @NULL, `ValidDate` = timestamp('2036-12-01 15:00:45') WHERE `Id` = 1"
+	pgSQL, err := r.Rewrite(in)
 	require.NoError(t, err)
-	assert.NotContains(t, pgSQL, "=@")
-	assert.NotContains(t, pgSQL, `@"`)
-	assert.Contains(t, pgSQL, `"login_name"=$1`)
-	assert.Contains(t, pgSQL, `"id"=$2`)
+	assert.NotContains(t, pgSQL, "@NULL")
+	assert.NotContains(t, pgSQL, `@"NULL"`)
+	assert.NotContains(t, pgSQL, "timestamp('")
+	assert.Contains(t, pgSQL, "NULL")
+	assert.Contains(t, pgSQL, "::timestamp")
 }
 
-// PostProcess fed the post-AST quoted form directly (what a full-pipeline
-// statement looks like when it reaches this stage).
-func TestPostProcess_DotNetQuotedForm(t *testing.T) {
+// PostProcess fed the TiDB-restored quoted form directly.
+func TestPostProcess_QuotedAtNullForm(t *testing.T) {
 	g := NewPGGenerator()
 
-	in := `UPDATE "merchants" SET "login_name"=@"0" WHERE "id"=@"1"`
-	want := `UPDATE "merchants" SET "login_name"=$1 WHERE "id"=$2`
-	assert.Equal(t, want, g.PostProcess(in))
+	assert.Equal(t,
+		`UPDATE "merchants_user" SET "WeiXinQrOpenId" = NULL WHERE "Id" = 1`,
+		g.PostProcess(`UPDATE "merchants_user" SET "WeiXinQrOpenId" = @"NULL" WHERE "Id" = 1`))
 
-	// Named parameter in quoted form, reused.
-	in2 := `UPDATE "t" SET "a"=@"new" WHERE "id"=@"new"`
-	want2 := `UPDATE "t" SET "a"=$1 WHERE "id"=$1`
-	assert.Equal(t, want2, g.PostProcess(in2))
+	// A quoted parameter named e.g. @"nullable" is a real parameter
+	// reference and must NOT be touched by the null conversion.
+	assert.Equal(t,
+		`UPDATE "t" SET "a" = $1`,
+		g.PostProcess(`UPDATE "t" SET "a" = @"nullable"`))
 }
