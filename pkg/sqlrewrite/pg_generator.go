@@ -273,6 +273,19 @@ func (g *PGGenerator) PostProcess(sql string) string {
 	// MySQL: LIMIT offset, count → PostgreSQL: LIMIT count OFFSET offset
 	sql = g.convertLimitSyntax(sql)
 
+	// Convert MySQL's Chinese-collation ordering (TD.SDK OrderByGBK:
+	// `CONVERT(col USING gbk) COLLATE gbk_chinese_ci`) to PostgreSQL's
+	// convert_to(col, 'GBK'): GBK byte order ≈ pinyin order. The USING
+	// form is MySQL-only and PostgreSQL died at the comma (1064).
+	sql = g.convertGBKOrderBy(sql)
+
+	// PostgreSQL accepts only bare output-column references (or ordinals)
+	// in the ORDER BY of a UNION/INTERSECT/EXCEPT; MySQL also allows
+	// expressions (TD.SDK emits UNION + GBK-expression ORDER BY). Wrap
+	// the set operation in a subquery so expression ORDER BY keeps working
+	// (observed: `invalid UNION/INTERSECT/EXCEPT ORDER BY clause`).
+	sql = g.convertUnionOrderByExpr(sql)
+
 	// Note: LOCK IN SHARE MODE is already converted to FOR SHARE by TiDB parser at parse time
 
 	// Fix implicit cross join syntax from TiDB parser
@@ -1891,6 +1904,295 @@ func (g *PGGenerator) convertDotNetNullAndTimestamp(sql string) string {
 		i++
 	}
 	return b.String()
+}
+
+// gbkConvertUsingPattern matches MySQL's Chinese-collation ordering clause
+// at the start of s, with an optional COLLATE tail:
+// CONVERT(<expr> USING gbk) [COLLATE <name>]. This is the raw client form
+// (TD.SDK ParametersList.OrderByGBK).
+var gbkConvertUsingPattern = regexp.MustCompile(`(?i)^CONVERT\s*\(\s*([^,()]+?)\s+USING\s+gbk\s*\)\s*(?:COLLATE\s+[A-Za-z0-9_]+)?`)
+
+// gbkCastCommaPattern matches the form the TiDB AST pipeline rewrites
+// CONVERT(x USING gbk) into: CAST(<expr>, 'gbk') — a comma inside CAST is
+// MySQL/TiDB-restore syntax, never valid PostgreSQL (PG CAST uses AS), and
+// the 1064 error was reported at exactly that comma.
+var gbkCastCommaPattern = regexp.MustCompile(`(?i)^CAST\s*\(\s*([^,()]+?)\s*,\s*'gbk'\s*\)`)
+
+// gbkCollateWordPattern matches a bare MySQL COLLATE clause at the start
+// of s: `COLLATE <unquoted-identifier>` — MySQL-only ordering syntax.
+var gbkCollateWordPattern = regexp.MustCompile(`(?i)^COLLATE\s+[A-Za-z0-9_]+`)
+
+// convertGBKOrderBy rewrites MySQL's Chinese-collation ordering to the
+// PostgreSQL equivalent. TD.SDK's ParametersList.OrderByGBK emits
+// `ORDER BY CONVERT(AppName USING gbk) COLLATE gbk_chinese_ci`; the USING
+// form is MySQL-only, and the AST pipeline rewrites it into the equally
+// PostgreSQL-invalid `CAST(col, 'gbk')` (the 1064 was reported at that
+// comma). GBK byte order ≈ pinyin order, so ordering by
+// convert_to(col, 'GBK') preserves the intent. A bare COLLATE tail is
+// dropped along with its leading whitespace. String-literal interiors are
+// never touched.
+func (g *PGGenerator) convertGBKOrderBy(sql string) string {
+	lower := strings.ToLower(sql)
+	if !strings.Contains(lower, "using gbk") && !strings.Contains(lower, "'gbk'") &&
+		!strings.Contains(lower, "collate ") {
+		return sql
+	}
+
+	var b strings.Builder
+	b.Grow(len(sql))
+	n := len(sql)
+	i := 0
+	for i < n {
+		// Copy string literals verbatim (MySQL rules: \-escapes, '' doubling).
+		if sql[i] == '\'' {
+			end := i + 1
+			for end < n {
+				if sql[end] == '\\' && end+1 < n {
+					end += 2
+					continue
+				}
+				if sql[end] == '\'' {
+					if end+1 < n && sql[end+1] == '\'' {
+						end += 2
+						continue
+					}
+					end++
+					break
+				}
+				end++
+			}
+			if end > n {
+				end = n
+			}
+			b.WriteString(sql[i:end])
+			i = end
+			continue
+		}
+
+		// Whitespace followed by a bare COLLATE <word> clause: drop both
+		// (MySQL-only ordering modifier; PG collations are quoted/AS forms).
+		if sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\n' {
+			j := i
+			for j < n && (sql[j] == ' ' || sql[j] == '\t' || sql[j] == '\n') {
+				j++
+			}
+			if j < n && (j == 0 || !isWordByte(sql[j-1])) {
+				if m := gbkCollateWordPattern.FindString(sql[j:]); m != "" {
+					i = j + len(m)
+					continue
+				}
+			}
+			b.WriteByte(sql[i])
+			i++
+			continue
+		}
+
+		atWordStart := i == 0 || !isWordByte(sql[i-1])
+		if atWordStart {
+			// Raw client form: CONVERT(x USING gbk) [COLLATE name].
+			if m := gbkConvertUsingPattern.FindStringSubmatch(sql[i:]); m != nil {
+				end := i + len(m[0])
+				if end >= n || !isWordByte(sql[end]) {
+					b.WriteString("convert_to(" + strings.TrimSpace(m[1]) + ", 'GBK')")
+					i = end
+					continue
+				}
+			}
+			// AST-rewritten form: CAST(x, 'gbk').
+			if m := gbkCastCommaPattern.FindStringSubmatch(sql[i:]); m != nil {
+				b.WriteString("convert_to(" + strings.TrimSpace(m[1]) + ", 'GBK')")
+				i += len(m[0])
+				continue
+			}
+		}
+
+		b.WriteByte(sql[i])
+		i++
+	}
+	return b.String()
+}
+
+// unionOrderTrivialItem matches an ORDER BY item that is a bare output
+// column reference (optionally quoted) or an ordinal, with optional
+// ASC/DESC — the only forms PostgreSQL accepts directly after a set
+// operation.
+var unionOrderTrivialItem = regexp.MustCompile(`(?i)^(?:\d+|"?[A-Za-z_][A-Za-z0-9_$]*"?)\s*(?:asc|desc)?$`)
+
+// convertUnionOrderByExpr wraps a top-level UNION/INTERSECT/EXCEPT in a
+// subquery when its ORDER BY contains an expression: PostgreSQL restricts
+// a set operation's ORDER BY to output column names or ordinals, while
+// MySQL (and TD.SDK's OrderByGBK) freely orders the combined result by
+// expressions. With the wrapper the expression is evaluated over the
+// subquery's output columns, which is exactly MySQL's semantics.
+//
+// Trivial ORDER BY items (column names, ordinals) are left alone, and so
+// are statements without a top-level set operation (plain SELECTs accept
+// expression ORDER BY in PostgreSQL). LIMIT/OFFSET clauses stay outside
+// the wrapper. String literals and quoted identifiers are never scanned.
+//
+// Limitation: a set operation nested inside parentheses followed by an
+// outer ORDER BY (not a shape TD.SDK emits) is not wrapped.
+func (g *PGGenerator) convertUnionOrderByExpr(sql string) string {
+	upper := strings.ToUpper(sql)
+	if !strings.Contains(upper, "UNION") && !strings.Contains(upper, "INTERSECT") &&
+		!strings.Contains(upper, "EXCEPT") && !strings.Contains(upper, "MINUS") {
+		return sql
+	}
+
+	n := len(sql)
+	depth := 0
+	hasSetOp := false
+	orderByIdx := -1
+
+	i := 0
+	for i < n {
+		c := sql[i]
+		switch {
+		case c == '\'':
+			i = skipSQLString(sql, i)
+		case c == '"':
+			i = skipQuotedIdent(sql, i)
+		case c == '(':
+			depth++
+			i++
+		case c == ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case isWordByte(c) && (i == 0 || !isWordByte(sql[i-1])) && depth == 0:
+			wordEnd := i
+			for wordEnd < n && isWordByte(sql[wordEnd]) {
+				wordEnd++
+			}
+			switch strings.ToUpper(sql[i:wordEnd]) {
+			case "UNION", "INTERSECT", "EXCEPT", "MINUS":
+				hasSetOp = true
+			case "ORDER":
+				j := wordEnd
+				for j < n && isSpaceByte(sql[j]) {
+					j++
+				}
+				if j+2 <= n && strings.EqualFold(sql[j:j+2], "BY") {
+					orderByIdx = i // last top-level ORDER BY wins
+				}
+			}
+			i = wordEnd
+		default:
+			i++
+		}
+	}
+	if !hasSetOp || orderByIdx == -1 {
+		return sql
+	}
+
+	// Skip "ORDER BY" to the items.
+	k := orderByIdx + len("ORDER")
+	for k < n && isSpaceByte(sql[k]) {
+		k++
+	}
+	k += len("BY")
+	for k < n && isSpaceByte(sql[k]) {
+		k++
+	}
+	itemsStart := k
+
+	// Find a top-level LIMIT/OFFSET/FOR/FETCH terminating the items.
+	itemsEnd := n
+	depth = 0
+	i = itemsStart
+	for i < n {
+		c := sql[i]
+		switch {
+		case c == '\'':
+			i = skipSQLString(sql, i)
+		case c == '"':
+			i = skipQuotedIdent(sql, i)
+		case c == '(':
+			depth++
+			i++
+		case c == ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case isWordByte(c) && (i == itemsStart || !isWordByte(sql[i-1])) && depth == 0:
+			wordEnd := i
+			for wordEnd < n && isWordByte(sql[wordEnd]) {
+				wordEnd++
+			}
+			switch strings.ToUpper(sql[i:wordEnd]) {
+			case "LIMIT", "OFFSET", "FOR", "FETCH":
+				itemsEnd = i
+				i = n // stop scanning
+				continue
+			}
+			i = wordEnd
+		default:
+			i++
+		}
+	}
+
+	items := strings.TrimSpace(sql[itemsStart:itemsEnd])
+	if items == "" {
+		return sql
+	}
+	for _, it := range g.splitFuncArgs(items) {
+		if !unionOrderTrivialItem.MatchString(strings.TrimSpace(it)) {
+			// At least one expression item: wrap the set operation.
+			var b strings.Builder
+			b.WriteString("SELECT * FROM (")
+			b.WriteString(strings.TrimRight(sql[:orderByIdx], " \t\n\r;"))
+			b.WriteString(") AS union_result ORDER BY ")
+			b.WriteString(items)
+			if suffix := strings.TrimSpace(sql[itemsEnd:]); suffix != "" {
+				b.WriteString(" ")
+				b.WriteString(suffix)
+			}
+			return b.String()
+		}
+	}
+	return sql
+}
+
+// skipSQLString returns the index just past a '...' string literal that
+// starts at i (MySQL rules: \-escapes and '' doubling).
+func skipSQLString(sql string, i int) int {
+	n := len(sql)
+	j := i + 1
+	for j < n {
+		if sql[j] == '\\' && j+1 < n {
+			j += 2
+			continue
+		}
+		if sql[j] == '\'' {
+			if j+1 < n && sql[j+1] == '\'' {
+				j += 2
+				continue
+			}
+			return j + 1
+		}
+		j++
+	}
+	return n
+}
+
+// skipQuotedIdent returns the index just past a "..." quoted identifier
+// that starts at i.
+func skipQuotedIdent(sql string, i int) int {
+	n := len(sql)
+	j := i + 1
+	for j < n && sql[j] != '"' {
+		j++
+	}
+	if j < n {
+		j++
+	}
+	return j
+}
+
+func isSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 // utcTimestampPattern matches the bare function call UTC_TIMESTAMP()
