@@ -37,9 +37,11 @@ func TestRewrite_IdentifierCaseResolution(t *testing.T) {
 		want string
 	}{
 		{
-			"uppercase client spelling maps to stored camelCase",
+			// A and ID are unknown to the catalog (alias, missing column):
+			// kept as written; STATUS maps to the stored "Status".
+			"uppercase client spelling maps to stored camelCase; unknowns kept",
 			"SELECT A.STATUS FROM merchants_info A WHERE A.ID = 1",
-			`SELECT "a"."Status" FROM "merchants_info" AS "a" WHERE "a"."id"=1`,
+			`SELECT "A"."Status" FROM "merchants_info" AS "A" WHERE "A"."ID"=1`,
 		},
 		{
 			"client-exact camelCase stays exact",

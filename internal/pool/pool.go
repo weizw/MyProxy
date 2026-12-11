@@ -175,6 +175,31 @@ func (p *Pool) DefaultDatabase() string {
 	return p.config.Database
 }
 
+// QueryCatalog runs a one-shot query on a standalone connection to the
+// given database ("" = the configured default) and streams rows to fn.
+// Implements mapper.CatalogQuerier for the identifier-case resolver. The
+// temporary connection never disturbs session connections or search_path.
+func (p *Pool) QueryCatalog(ctx context.Context, database, sql string, fn func(rows pgx.Rows) error) error {
+	if database == "" {
+		database = p.config.Database
+	}
+	conn, err := p.ConnectTemporary(ctx, database)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+
+	rows, err := conn.Query(ctx, sql)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if err := fn(rows); err != nil {
+		return err
+	}
+	return rows.Err()
+}
+
 // ConnectTemporary opens a standalone connection to the given database,
 // detached from any session. Callers must Close it when done. Used for
 // cross-database metadata queries (SHOW TABLES FROM <other-db>) that must
