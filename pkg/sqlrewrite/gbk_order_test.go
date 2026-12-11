@@ -78,7 +78,7 @@ func TestRewrite_GBKOrderByLiveShape(t *testing.T) {
 	assert.NotContains(t, pgSQL, "USING gbk")
 	assert.NotContains(t, pgSQL, "gbk_chinese_ci")
 	assert.NotContains(t, pgSQL, "CAST(")
-	assert.Contains(t, pgSQL, `convert_to("AppName", 'GBK')`)
+	assert.Contains(t, pgSQL, `convert_to("appname", 'GBK')`)
 }
 
 // PostProcess fed the AST-emitted CAST comma form directly.

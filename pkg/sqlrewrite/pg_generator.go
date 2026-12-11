@@ -52,9 +52,16 @@ func (g *PGGenerator) createPGRestoreCtx(sb *strings.Builder) *format.RestoreCtx
 	// RestoreTiDBSpecialComment - Remove TiDB special comments
 	// RestoreStringWithoutCharset - Remove charset declarations
 	// RestoreNameBackQuotes - Use double quotes instead of backticks
+	// RestoreNameLowercase - Restore identifiers lowercased: PostgreSQL
+	//   matches QUOTED identifiers case-sensitively and the TiDB restore
+	//   quotes everything ("a"."STATUS"), while MySQL lookups are
+	//   case-insensitive and clients freely mix casing. The migrated
+	//   schema stores unquoted (→lowercased) names, so folding the
+	//   restore output to lowercase makes every client casing match.
 	flags := format.RestoreStringSingleQuotes |
 		format.RestoreKeyWordUppercase |
-		format.RestoreNameBackQuotes
+		format.RestoreNameBackQuotes |
+		format.RestoreNameLowercase
 
 	ctx := format.NewRestoreCtx(flags, sb)
 

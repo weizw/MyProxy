@@ -86,7 +86,7 @@ func TestRewrite_UnionGBKOrderByLiveShape(t *testing.T) {
 	pgSQL, err := r.Rewrite(in)
 	require.NoError(t, err)
 	assert.Contains(t, pgSQL, "SELECT * FROM (")
-	assert.Contains(t, pgSQL, `convert_to("AppName", 'GBK')`)
+	assert.Contains(t, pgSQL, `convert_to("appname", 'GBK')`)
 	assert.NotContains(t, pgSQL, "USING gbk")
 	assert.NotContains(t, pgSQL, "gbk_chinese_ci")
 	assert.NotContains(t, pgSQL, "CAST(")
