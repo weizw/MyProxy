@@ -51,3 +51,17 @@ func TestBuildShowCharsetSQLLike(t *testing.T) {
 	assert.Equal(t, "utf8%", args[0])
 	assert.Contains(t, query, "LIKE $1")
 }
+
+// A NULL in the Default column crashed MySql.Data 9.x during connect
+// (LoadCharacterSetsAsync → ParseInt32 FormatException, TD.Merchants
+// Login): the '' literals the generator emitted were converted to NULL by
+// a still-A-mode backing database (Vastbase datcompatibility=A: '' IS
+// NULL). Synthetic SHOW responses must never depend on the backing
+// database's compatibility mode — emit 'No' instead of '' for non-default
+// collations (clients test == "Yes").
+func TestBuildShowCollationSQL_ModeProofLiterals(t *testing.T) {
+	query, _ := BuildShowCollationSQL("")
+	assert.NotContains(t, query, "''",
+		"empty-string literals become NULL on A-mode backing databases")
+	assert.Contains(t, query, `'No'`)
+}

@@ -244,6 +244,15 @@ var mysqlToPostgresVars = map[string]VarMapping{
 	// and broke every JDBC connection in a retry loop).
 	"auto_increment_increment": {Scope: ScopeInternal, StaticValue: "1"},
 	"init_connect":             {Scope: ScopeInternal, NoOp: true},
+
+	// Connector/NET (MySql.Data 8.x) connect sequence: LoadServerProperties
+	// reads @@autocommit into serverProps, and LoadCharacterSetsAsync does
+	// Convert.ToInt32(serverProps["autocommit"]). An unmapped answer ("")
+	// crashed the driver with FormatException before any business SQL ran
+	// (TD.Merchants Login). Real MySQL answers these numerically.
+	"autocommit":            {Scope: ScopeInternal, StaticValue: "1"},
+	"sql_auto_is_null":      {Scope: ScopeInternal, StaticValue: "0"},
+	"auto_increment_offset": {Scope: ScopeInternal, StaticValue: "1"},
 	"license":                   {Scope: ScopeInternal, StaticValue: "GPL"},
 	"lower_case_table_names":    {Scope: ScopeInternal, StaticValue: "1"},
 	"performance_schema":       {Scope: ScopeInternal, StaticValue: "0"},
