@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -60,7 +61,7 @@ func TestPostProcess_GBKOrderBy(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, g.PostProcess(tc.in))
+			assert.Equal(t, tc.want, g.PostProcess(context.Background(), tc.in))
 		})
 	}
 }
@@ -73,7 +74,7 @@ func TestRewrite_GBKOrderByLiveShape(t *testing.T) {
 	r := NewRewriter(true)
 
 	in := "SELECT * FROM merchants_info ORDER BY\nCONVERT(AppName USING gbk) COLLATE gbk_chinese_ci"
-	pgSQL, err := r.Rewrite(in)
+	pgSQL, err := r.Rewrite(context.Background(), in)
 	require.NoError(t, err)
 	assert.NotContains(t, pgSQL, "USING gbk")
 	assert.NotContains(t, pgSQL, "gbk_chinese_ci")
@@ -87,5 +88,5 @@ func TestPostProcess_GBKCastCommaForm(t *testing.T) {
 
 	assert.Equal(t,
 		`SELECT * FROM "merchants_info" ORDER BY convert_to("AppName", 'GBK')`,
-		g.PostProcess(`SELECT * FROM "merchants_info" ORDER BY CAST("AppName", 'gbk')`))
+		g.PostProcess(context.Background(), `SELECT * FROM "merchants_info" ORDER BY CAST("AppName", 'gbk')`))
 }

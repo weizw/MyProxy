@@ -73,3 +73,91 @@ func TestValidateRejectsZeroCollationID(t *testing.T) {
 	cfg.Server.MySQLCollationID = 0
 	assert.Error(t, cfg.Validate())
 }
+
+// Identifier case policies: the cluster runs mixed-casing schemas — nacos
+// stores all-lowercase names, td_merchant/td_conf store camelCase — and
+// PostgreSQL matches quoted identifiers case-sensitively, so each database
+// needs an explicit normalization policy.
+
+func TestIdentifierCasePolicyFor(t *testing.T) {
+	c := IdentifierCaseConfig{
+		Mode: "catalog",
+		Databases: map[string]string{
+			"nacos":      "lowercase",
+			"td_merchant": "catalog",
+			"td_conf":    "preserve",
+		},
+	}
+	assert.Equal(t, "lowercase", c.PolicyFor("nacos"))
+	assert.Equal(t, "preserve", c.PolicyFor("td_conf"))
+	assert.Equal(t, "catalog", c.PolicyFor("td_merchant"))
+	// Unlisted databases fall back to Mode.
+	assert.Equal(t, "catalog", c.PolicyFor("td_log"))
+	// Empty config defaults to catalog.
+	var empty IdentifierCaseConfig
+	assert.Equal(t, "catalog", empty.PolicyFor("anything"))
+}
+
+func TestIdentifierCaseValidate(t *testing.T) {
+	assert.NoError(t, IdentifierCaseConfig{}.Validate())
+	assert.NoError(t, IdentifierCaseConfig{
+		Mode:      "lowercase",
+		Databases: map[string]string{"nacos": "catalog"},
+	}.Validate())
+	assert.Error(t, IdentifierCaseConfig{
+		Databases: map[string]string{"x": "folding"},
+	}.Validate())
+	assert.Error(t, IdentifierCaseConfig{Mode: "shout"}.Validate())
+}
+
+func TestIdentifierCaseBuildResolver(t *testing.T) {
+	// Catalog engine: nacos has lowercase id, td_conf has camelCase Id.
+	catalog := func(database, lowercased string) (string, bool) {
+		switch {
+		case database == "nacos" && lowercased == "id":
+			return "id", true
+		case database == "td_conf" && lowercased == "id":
+			return "Id", true
+		}
+		return "", false
+	}
+	c := IdentifierCaseConfig{
+		Mode: "catalog",
+		Databases: map[string]string{
+			"nacos":   "lowercase",
+			"td_merchant": "catalog",
+			"td_x":    "preserve",
+		},
+	}
+	resolve := c.BuildResolver("td_merchant", catalog)
+
+	// lowercase policy: any spelling folds, no catalog consulted.
+	exact, ok := resolve("nacos", "id")
+	assert.True(t, ok)
+	assert.Equal(t, "id", exact)
+	exact, ok = resolve("nacos", "whatever")
+	assert.True(t, ok)
+	assert.Equal(t, "whatever", exact)
+
+	// catalog policy (td_merchant, the defaultDB too): engine consulted.
+	exact, ok = resolve("td_conf", "id")
+	assert.True(t, ok)
+	assert.Equal(t, "Id", exact)
+	_, ok = resolve("td_merchant", "id")
+	assert.False(t, ok) // td_merchant catalog has no lowercase id in this fake
+
+	// preserve policy: never resolved.
+	_, ok = resolve("td_x", "id")
+	assert.False(t, ok)
+
+	// Empty database falls back to the configured default (td_merchant).
+	_, ok = resolve("", "id")
+	assert.False(t, ok)
+}
+
+func TestIdentifierCaseBuildResolverNilCatalog(t *testing.T) {
+	c := IdentifierCaseConfig{Mode: "catalog"}
+	resolve := c.BuildResolver("db", nil)
+	_, ok := resolve("db", "id")
+	assert.False(t, ok)
+}

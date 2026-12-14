@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -40,8 +41,9 @@ func NewASTRewriterWithResolver(r IdentifierResolver) *ASTRewriter {
 }
 
 // Rewrite rewrites MySQL SQL to PostgreSQL SQL
-// This is the main public API
-func (r *ASTRewriter) Rewrite(sql string) (result string, retErr error) {
+// This is the main public API. ctx carries the target database annotation
+// (WithDatabase) consulted by the identifier-case resolver.
+func (r *ASTRewriter) Rewrite(ctx context.Context, sql string) (result string, retErr error) {
 	// Recover from panics in TiDB parser (parser has bugs with extreme placeholder patterns)
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -88,7 +90,7 @@ func (r *ASTRewriter) Rewrite(sql string) (result string, retErr error) {
 	}
 
 	// Step 4: Post-processing
-	pgSQL = r.generator.PostProcess(pgSQL)
+	pgSQL = r.generator.PostProcess(ctx, pgSQL)
 
 	// Record placeholder count (for debugging)
 	_ = paramCount
@@ -97,11 +99,11 @@ func (r *ASTRewriter) Rewrite(sql string) (result string, retErr error) {
 }
 
 // RewriteBatch rewrites multiple SQL statements in batch
-func (r *ASTRewriter) RewriteBatch(sqls []string) ([]string, error) {
+func (r *ASTRewriter) RewriteBatch(ctx context.Context, sqls []string) ([]string, error) {
 	results := make([]string, len(sqls))
 
 	for i, sql := range sqls {
-		rewritten, err := r.Rewrite(sql)
+		rewritten, err := r.Rewrite(ctx, sql)
 		if err != nil {
 			return nil, fmt.Errorf("failed to rewrite statement %d: %w", i, err)
 		}

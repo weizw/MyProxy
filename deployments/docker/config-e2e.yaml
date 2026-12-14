@@ -44,6 +44,19 @@ schema_cache:
   ttl: 5m
   invalidate_on_ddl: true
 
+# Per-database identifier case policies. nacos 的表全小写；td_* 系列库
+# 存 camelCase（"Id"、"CreateTime"），被 Java 与 .NET 客户端混用访问。
+#   lowercase: 全库标识符折叠为小写（零目录查询）
+#   catalog:   按目标库 pg_catalog 把任意客户端拼写映射到存储大小写
+#   preserve:  保持客户端原样（逃生舱）
+identifier_case:
+  mode: catalog
+  databases:
+    nacos: lowercase
+    td_merchant: catalog
+    td_conf: catalog
+    td_log: catalog
+
 binlog:
   enabled: false
 

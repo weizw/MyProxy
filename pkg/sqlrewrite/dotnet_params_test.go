@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -50,7 +51,7 @@ func TestPostProcess_BareAtNull(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, g.PostProcess(tc.in))
+			assert.Equal(t, tc.want, g.PostProcess(context.Background(), tc.in))
 		})
 	}
 }
@@ -62,10 +63,10 @@ func TestPostProcess_BareAtNullInStringsUntouched(t *testing.T) {
 
 	assert.Equal(t,
 		`SELECT 'literal @NULL mention' FROM t`,
-		g.PostProcess(`SELECT 'literal @NULL mention' FROM t`))
+		g.PostProcess(context.Background(), `SELECT 'literal @NULL mention' FROM t`))
 	assert.Equal(t,
 		`SELECT 'a''@NULL b' FROM t`,
-		g.PostProcess(`SELECT 'a''@NULL b' FROM t`))
+		g.PostProcess(context.Background(), `SELECT 'a''@NULL b' FROM t`))
 }
 
 func TestPostProcess_TimestampFuncCall(t *testing.T) {
@@ -95,7 +96,7 @@ func TestPostProcess_TimestampFuncCall(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, g.PostProcess(tc.in))
+			assert.Equal(t, tc.want, g.PostProcess(context.Background(), tc.in))
 		})
 	}
 }
@@ -109,7 +110,7 @@ func TestRewrite_MerchantsUpdateLiveShape(t *testing.T) {
 	r := NewRewriter(true)
 
 	in := "UPDATE `merchants_user` SET `WeiXinQrOpenId` = @NULL, `ValidDate` = timestamp('2036-12-01 15:00:45') WHERE `Id` = 1"
-	pgSQL, err := r.Rewrite(in)
+	pgSQL, err := r.Rewrite(context.Background(), in)
 	require.NoError(t, err)
 	assert.NotContains(t, pgSQL, "@NULL")
 	assert.NotContains(t, pgSQL, `@"NULL"`)
@@ -124,11 +125,11 @@ func TestPostProcess_QuotedAtNullForm(t *testing.T) {
 
 	assert.Equal(t,
 		`UPDATE "merchants_user" SET "WeiXinQrOpenId" = NULL WHERE "Id" = 1`,
-		g.PostProcess(`UPDATE "merchants_user" SET "WeiXinQrOpenId" = @"NULL" WHERE "Id" = 1`))
+		g.PostProcess(context.Background(), `UPDATE "merchants_user" SET "WeiXinQrOpenId" = @"NULL" WHERE "Id" = 1`))
 
 	// A quoted parameter named e.g. @"nullable" is a real parameter
 	// reference and must NOT be touched by the null conversion.
 	assert.Equal(t,
 		`UPDATE "t" SET "a" = $1`,
-		g.PostProcess(`UPDATE "t" SET "a" = @"nullable"`))
+		g.PostProcess(context.Background(), `UPDATE "t" SET "a" = @"nullable"`))
 }

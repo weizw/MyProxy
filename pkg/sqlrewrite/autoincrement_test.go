@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -58,7 +59,7 @@ func TestRewrite_CreateTableAutoIncrement(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			pgSQL, err := r.Rewrite(tc.ddl)
+			pgSQL, err := r.Rewrite(context.Background(), tc.ddl)
 			require.NoError(t, err)
 			assert.Contains(t, pgSQL, tc.wantType)
 			assert.NotContains(t, pgSQL, "AUTO_INCREMENT")
@@ -72,7 +73,7 @@ func TestRewrite_CreateTableAutoIncrementTableOption(t *testing.T) {
 	// MySQL table option `AUTO_INCREMENT = 1` (initial value) is not valid
 	// PostgreSQL and must be dropped alongside ENGINE etc.
 	ddl := "CREATE TABLE t (id INT NOT NULL AUTO_INCREMENT, name VARCHAR(10)) AUTO_INCREMENT=1 ENGINE=InnoDB"
-	pgSQL, err := r.Rewrite(ddl)
+	pgSQL, err := r.Rewrite(context.Background(), ddl)
 	require.NoError(t, err)
 	assert.Contains(t, pgSQL, "SERIAL")
 	assert.NotContains(t, pgSQL, "AUTO_INCREMENT")
@@ -85,7 +86,7 @@ func TestRewrite_InsertOmitIdOnSerialTable(t *testing.T) {
 	r := NewRewriter(true)
 
 	sql := "INSERT INTO config_info(data_id,group_id,content) VALUES('a','b','c')"
-	pgSQL, err := r.Rewrite(sql)
+	pgSQL, err := r.Rewrite(context.Background(), sql)
 	require.NoError(t, err)
 	assert.Contains(t, pgSQL, `"data_id"`)
 	// No standalone "id" column in the column list (quoted form; data_id

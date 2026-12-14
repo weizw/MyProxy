@@ -9,14 +9,100 @@ import (
 )
 
 type Config struct {
-	Server        ServerConfig        `yaml:"server"`
-	Postgres      PostgresConfig      `yaml:"postgres"`
-	Auth          AuthConfig          `yaml:"auth"`
-	Security      SecurityConfig      `yaml:"security"`
-	SQLRewrite    SQLRewriteConfig    `yaml:"sql_rewrite"`
-	Observability ObservabilityConfig `yaml:"observability"`
-	SchemaCache   SchemaCacheConfig   `yaml:"schema_cache"`
-	Binlog        BinlogConfig        `yaml:"binlog"`
+	Server         ServerConfig         `yaml:"server"`
+	Postgres       PostgresConfig       `yaml:"postgres"`
+	Auth           AuthConfig           `yaml:"auth"`
+	Security       SecurityConfig       `yaml:"security"`
+	SQLRewrite     SQLRewriteConfig     `yaml:"sql_rewrite"`
+	Observability  ObservabilityConfig  `yaml:"observability"`
+	SchemaCache    SchemaCacheConfig    `yaml:"schema_cache"`
+	IdentifierCase IdentifierCaseConfig `yaml:"identifier_case"`
+	Binlog         BinlogConfig         `yaml:"binlog"`
+}
+
+// Identifier case policies. The cluster runs mixed-casing schemas: nacos
+// stores all-lowercase names (its DDL is lowercase), while td_merchant /
+// td_conf / td_log store camelCase ("Id", "CreateTime") and are consumed
+// by both Java (Connector/J) and .NET (MySql.Data/NPoco) clients whose
+// generated SQL casing follows their own conventions. PostgreSQL matches
+// quoted identifiers case-sensitively, so each database needs an
+// explicit policy for how the rewriter normalizes identifiers.
+const (
+	// CasePolicyCatalog resolves identifiers against the target
+	// database's pg_catalog, mapping any client spelling to the stored
+	// casing. The robust default.
+	CasePolicyCatalog = "catalog"
+	// CasePolicyPreserve keeps the client's casing verbatim.
+	CasePolicyPreserve = "preserve"
+	// CasePolicyLowercase folds every quoted identifier to lowercase —
+	// correct and cheap when the whole database stores lowercase names.
+	CasePolicyLowercase = "lowercase"
+)
+
+// IdentifierCaseConfig declares per-database identifier case policies.
+type IdentifierCaseConfig struct {
+	// Mode is the policy for databases not listed in Databases.
+	// Empty defaults to catalog.
+	Mode string `yaml:"mode"`
+	// Databases maps a PG database name to its policy, overriding Mode.
+	Databases map[string]string `yaml:"databases"`
+}
+
+// PolicyFor returns the policy for a database ("" falls back to Mode).
+func (c IdentifierCaseConfig) PolicyFor(database string) string {
+	if p, ok := c.Databases[database]; ok {
+		return p
+	}
+	if c.Mode != "" {
+		return c.Mode
+	}
+	return CasePolicyCatalog
+}
+
+// Validate checks the declared policies.
+func (c IdentifierCaseConfig) Validate() error {
+	for db, p := range c.Databases {
+		switch p {
+		case CasePolicyCatalog, CasePolicyPreserve, CasePolicyLowercase:
+		default:
+			return fmt.Errorf("identifier_case.databases[%s]: unknown policy %q (want %s|%s|%s)",
+				db, p, CasePolicyCatalog, CasePolicyPreserve, CasePolicyLowercase)
+		}
+	}
+	switch c.Mode {
+	case "", CasePolicyCatalog, CasePolicyPreserve, CasePolicyLowercase:
+	default:
+		return fmt.Errorf("identifier_case.mode: unknown policy %q (want %s|%s|%s)",
+			c.Mode, CasePolicyCatalog, CasePolicyPreserve, CasePolicyLowercase)
+	}
+	return nil
+}
+
+// BuildResolver combines the per-database policies with a catalog lookup
+// (the engine behind CasePolicyCatalog) into the resolver the rewriter
+// consults. defaultDB substitutes for an empty database (sessions before
+// their first database switch); a nil catalog keeps catalog policy
+// degenerate (miss → client casing preserved).
+func (c IdentifierCaseConfig) BuildResolver(
+	defaultDB string,
+	catalog func(database, lowercased string) (string, bool),
+) func(database, lowercased string) (string, bool) {
+	return func(database, lowercased string) (string, bool) {
+		if database == "" {
+			database = defaultDB
+		}
+		switch c.PolicyFor(database) {
+		case CasePolicyPreserve:
+			return "", false
+		case CasePolicyLowercase:
+			return lowercased, true
+		default: // CasePolicyCatalog
+			if catalog == nil {
+				return "", false
+			}
+			return catalog(database, lowercased)
+		}
+	}
 }
 
 type ServerConfig struct {
@@ -227,6 +313,10 @@ func (c *Config) Validate() error {
 		if c.Security.TLSCert == "" || c.Security.TLSKey == "" {
 			return fmt.Errorf("tls_cert and tls_key are required when enable_tls is true")
 		}
+	}
+
+	if err := c.IdentifierCase.Validate(); err != nil {
+		return err
 	}
 
 	return nil

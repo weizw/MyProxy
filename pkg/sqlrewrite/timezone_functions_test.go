@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -76,7 +77,7 @@ func TestPostProcess_TimezoneFunctions(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, g.PostProcess(tc.in))
+			assert.Equal(t, tc.want, g.PostProcess(context.Background(), tc.in))
 		})
 	}
 }
@@ -84,7 +85,7 @@ func TestPostProcess_TimezoneFunctions(t *testing.T) {
 func TestRewrite_TimezoneProbe(t *testing.T) {
 	r := NewRewriter(true)
 
-	pgSQL, err := r.Rewrite("SELECT TIMEDIFF(NOW(), UTC_TIMESTAMP())")
+	pgSQL, err := r.Rewrite(context.Background(), "SELECT TIMEDIFF(NOW(), UTC_TIMESTAMP())")
 	require.NoError(t, err)
 	assert.NotContains(t, pgSQL, "TIMEDIFF")
 	assert.NotContains(t, pgSQL, "UTC_TIMESTAMP")

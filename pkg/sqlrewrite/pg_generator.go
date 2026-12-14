@@ -3,6 +3,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
@@ -195,7 +196,7 @@ func (g *PGGenerator) ConvertFunctionCall(funcName string, args []string) string
 
 // PostProcess post-processes the generated SQL
 // Used to handle details that cannot be converted through AST
-func (g *PGGenerator) PostProcess(sql string) string {
+func (g *PGGenerator) PostProcess(ctx context.Context, sql string) string {
 	// Replace backticks with double quotes (identifiers)
 	sql = strings.ReplaceAll(sql, "`", "\"")
 
@@ -300,7 +301,7 @@ func (g *PGGenerator) PostProcess(sql string) string {
 	// case-aware resolver from the handler (NewPGGeneratorWithResolver)
 	// and rewrites every quoted identifier to the catalog's exact stored
 	// casing; without a resolver identifiers pass through unchanged.
-	sql = g.resolveIdentifierCase(sql)
+	sql = g.resolveIdentifierCase(ctx, sql)
 
 	// Convert MySQL's Chinese-collation ordering (TD.SDK OrderByGBK:
 	// `CONVERT(col USING gbk) COLLATE gbk_chinese_ci`) to PostgreSQL's
@@ -2224,12 +2225,18 @@ func isSpaceByte(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-// IdentifierResolver maps a lowercased identifier to the catalog's exact
-// stored casing. ok=false means the name is unknown (or ambiguous across
-// tables): the caller keeps the client's casing verbatim. The handler
-// builds one from pg_catalog (mapper.IdentifierCaseCache); deployments
-// without a pool pass nil.
-type IdentifierResolver func(lowercased string) (exact string, ok bool)
+// IdentifierResolver maps a (database, lowercased identifier) pair to the
+// catalog's exact stored casing. ok=false means the name is unknown (or
+// ambiguous across tables) in that database: the caller keeps the client's
+// casing verbatim. The handler builds one from pg_catalog
+// (mapper.IdentifierCaseCache); deployments without a pool pass nil.
+//
+// Multi-database reality (observed in production): nacos stores all-
+// lowercase names ("id"), td_merchant and td_conf store camelCase ("Id"),
+// and NPoco-generated SQL casing follows the C# property spelling — so
+// the resolver MUST be consulted per the session's current database, not
+// against one global catalog.
+type IdentifierResolver func(database, lowercased string) (exact string, ok bool)
 
 // lowerASCII lowercases ASCII letters only (identifiers in this pipeline
 // are ASCII; non-ASCII bytes pass through).
@@ -2245,24 +2252,25 @@ func lowerASCII(s string) string {
 
 // resolveIdentifierCase rewrites every double-quoted identifier to the
 // catalog's stored casing. The migration preserves camelCase quoted names
-// ("CreateTime", "Status"), PostgreSQL matches quoted identifiers
-// case-sensitively, and MySQL clients freely mix casing (A.STATUS,
-// b.`Status`, merchants_info.CreateTime all target the same column) — so
-// the only casing that always matches is the one the catalog actually
-// stores. Without a resolver (unit tests, parse failures) identifiers pass
-// through unchanged. String literals are never touched.
-func (g *PGGenerator) resolveIdentifierCase(sql string) string {
+// ("CreateTime", "Status") in td_merchant/td_conf while nacos stores
+// lowercase names, PostgreSQL matches quoted identifiers case-sensitively,
+// and NPoco-generated SQL casing follows the C# property spelling — so the
+// only casing that always matches is the one the target database's catalog
+// actually stores. The current database arrives via the rewrite context
+// (ContextDatabase); the empty string falls back to the resolver's default.
+// Without a resolver (unit tests, parse failures) identifiers pass through
+// unchanged. String literals are never touched.
+func (g *PGGenerator) resolveIdentifierCase(ctx context.Context, sql string) string {
 	if g.identifierResolver == nil {
 		return sql
 	}
 
-	// Fast path: no quoted identifier containing an uppercase letter and
-	// no unquoted-candidate mismatch risk — identifiers already exact.
-	// (Cheap check: any double quote at all requires the resolver pass,
-	// because lowercase-looking client names may store camelCase.)
+	// Fast path: no quoted identifiers at all.
 	if !strings.Contains(sql, `"`) {
 		return sql
 	}
+
+	database := DatabaseFromContext(ctx)
 
 	var b strings.Builder
 	b.Grow(len(sql))
@@ -2277,7 +2285,7 @@ func (g *PGGenerator) resolveIdentifierCase(sql string) string {
 		case '"':
 			end := skipQuotedIdent(sql, i)
 			ident := sql[i+1 : end-1]
-			if exact, ok := g.identifierResolver(lowerASCII(ident)); ok {
+			if exact, ok := g.identifierResolver(database, lowerASCII(ident)); ok {
 				b.WriteString(`"` + exact + `"`)
 			} else {
 				b.WriteString(sql[i:end]) // unknown name: keep as written

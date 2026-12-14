@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -119,7 +120,7 @@ func TestPostProcess_HexLiterals(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, g.PostProcess(tc.in))
+			assert.Equal(t, tc.want, g.PostProcess(context.Background(), tc.in))
 		})
 	}
 }
@@ -129,14 +130,14 @@ func TestPostProcess_HexLiteralsNotOverrewritten(t *testing.T) {
 
 	// Already-converted literals must be stable (idempotence).
 	in := `INSERT INTO t VALUES ('\xC369'::bytea)`
-	assert.Equal(t, in, g.PostProcess(in))
+	assert.Equal(t, in, g.PostProcess(context.Background(), in))
 
 	// Odd digit counts are invalid MySQL hex literals: leave untouched
 	// rather than corrupting them.
-	assert.Equal(t, `INSERT INTO t VALUES (0x1)`, g.PostProcess(`INSERT INTO t VALUES (0x1)`))
+	assert.Equal(t, `INSERT INTO t VALUES (0x1)`, g.PostProcess(context.Background(), `INSERT INTO t VALUES (0x1)`))
 
 	// 0x inside identifiers must not be touched.
-	assert.Equal(t, `SELECT * FROM col_0xff`, g.PostProcess(`SELECT * FROM col_0xff`))
+	assert.Equal(t, `SELECT * FROM col_0xff`, g.PostProcess(context.Background(), `SELECT * FROM col_0xff`))
 }
 
 // ---------- AST-level BINARY(16) → BYTEA in CREATE TABLE ----------
@@ -145,7 +146,7 @@ func TestRewrite_CreateTableBinary(t *testing.T) {
 	r := NewRewriter(true)
 
 	sql := "CREATE TABLE `users` (`id` BINARY(16) NOT NULL PRIMARY KEY, `name` VARCHAR(50))"
-	pgSQL, err := r.Rewrite(sql)
+	pgSQL, err := r.Rewrite(context.Background(), sql)
 	require.NoError(t, err)
 	assert.Contains(t, pgSQL, "BYTEA")
 	assert.NotContains(t, pgSQL, "CHAR(16)")
@@ -159,7 +160,7 @@ func TestRewrite_InsertHexLiteral(t *testing.T) {
 	// the AST pipeline; the final PG output is a lowercased bytea literal
 	// (hex case is semantically irrelevant to PostgreSQL).
 	sql := "INSERT INTO `users` (`id`, `name`) VALUES (0xC3698FDB6F5B4DE5A0B0C0A82D5B7E9F, 'abc')"
-	pgSQL, err := r.Rewrite(sql)
+	pgSQL, err := r.Rewrite(context.Background(), sql)
 	require.NoError(t, err)
 	assert.Contains(t, pgSQL, `'\xc3698fdb6f5b4de5a0b0c0a82d5b7e9f'::bytea`)
 	assert.NotContains(t, pgSQL, `x'c369`)

@@ -114,14 +114,26 @@ func main() {
 
 	sessionMgr := session.NewManager()
 
-	// Identifier-case resolver: the migration preserves camelCase quoted
-	// names ("CreateTime"), PostgreSQL matches quoted identifiers
-	// case-sensitively, and MySQL clients freely mix casing (A.STATUS,
-	// b.`Status`). The rewriter maps every quoted identifier to the
-	// catalog's exact stored casing, loaded once per database from
-	// pg_catalog/pg_attribute and cached (5-minute TTL).
+	// Identifier-case resolver: per-database policies from config. nacos
+	// stores all-lowercase names (its DDL is lowercase) → fold; td_*
+	// databases store camelCase ("Id", "CreateTime") → resolve against
+	// that database's pg_catalog so every client casing (Java Connector/J,
+	// .NET NPoco) maps to the stored one. See internal/config for policies.
 	identCache := mapper.NewIdentifierCaseCache(pgPool, cfg.Postgres.Database)
-	rewriter := sqlrewrite.NewRewriterWithResolver(cfg.SQLRewrite.Enabled, identCache.Resolver())
+	identCache.SetOnRefresh(func(db string, err error) {
+		if err != nil {
+			logger.Error("identifier case catalog load failed",
+				zap.String("database", db), zap.Error(err))
+			return
+		}
+		dbs, total := identCache.Stats()
+		logger.Info("identifier case catalog loaded",
+			zap.String("database", db),
+			zap.Int("databases", dbs),
+			zap.Int("identifiers", total))
+	})
+	caseResolver := cfg.IdentifierCase.BuildResolver(cfg.Postgres.Database, identCache.Resolver())
+	rewriter := sqlrewrite.NewRewriterWithResolver(cfg.SQLRewrite.Enabled, caseResolver)
 
 	// Enable debug timing via environment variable APROXY_DEBUG_REWRITE_TIMING=1
 	// This helps identify slow SQL rewrites and validate the large SQL threshold
@@ -162,7 +174,7 @@ func main() {
 		}
 	}
 
-	handler := my.NewHandler(pgPool, sessionMgr, rewriter, metrics, logger, cfg.SQLRewrite.DebugSQL, replServer)
+	handler := my.NewHandler(pgPool, sessionMgr, rewriter, metrics, logger, cfg.SQLRewrite.DebugSQL, replServer, identCache)
 	authUser, authPassword := frontendAuthCredentials(cfg)
 
 	// Advertise the configured MySQL version and collation in the handshake

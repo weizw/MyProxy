@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -68,7 +69,7 @@ func TestPostProcess_UnionOrderByExpressionWrapped(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, g.PostProcess(tc.in))
+			assert.Equal(t, tc.want, g.PostProcess(context.Background(), tc.in))
 		})
 	}
 }
@@ -83,7 +84,7 @@ func TestRewrite_UnionGBKOrderByLiveShape(t *testing.T) {
 		"LEFT JOIN `merchants_info` ON `merchants_info`.`AppId` = `merchants_relation`.`RelationAppId` " +
 		"WHERE `merchants_relation`.`AppId`='60900' " +
 		"ORDER BY CONVERT(AppName USING gbk) COLLATE gbk_chinese_ci"
-	pgSQL, err := r.Rewrite(in)
+	pgSQL, err := r.Rewrite(context.Background(), in)
 	require.NoError(t, err)
 	assert.Contains(t, pgSQL, "SELECT * FROM (")
 	assert.Contains(t, pgSQL, `convert_to("AppName", 'GBK')`)

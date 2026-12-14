@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -53,8 +54,10 @@ func (r *Rewriter) DisableDebugTiming() {
 	r.debugTiming = false
 }
 
-// Rewrite rewrites a MySQL SQL statement to PostgreSQL using AST rewriter
-func (r *Rewriter) Rewrite(sql string) (string, error) {
+// Rewrite rewrites a MySQL SQL statement to PostgreSQL using AST rewriter.
+// ctx may carry the target PG database (WithDatabase) for the
+// identifier-case resolver.
+func (r *Rewriter) Rewrite(ctx context.Context, sql string) (string, error) {
 	if !r.enabled {
 		return sql, nil
 	}
@@ -76,7 +79,7 @@ func (r *Rewriter) Rewrite(sql string) (string, error) {
 
 	if r.astRewriter != nil {
 		// Use AST rewriter
-		rewritten, astErr := r.astRewriter.Rewrite(sql)
+		rewritten, astErr := r.astRewriter.Rewrite(ctx, sql)
 		if astErr == nil {
 			result = rewritten
 			method = "ast"
@@ -223,9 +226,10 @@ func (r *Rewriter) DetectUnsupported(sql string) []UnsupportedFeature {
 	return r.unsupportedDetector.Detect(sql)
 }
 
-// RewritePrepared rewrites a prepared statement and returns the parameter count
-func (r *Rewriter) RewritePrepared(sql string) (string, int, error) {
-	rewritten, err := r.Rewrite(sql)
+// RewritePrepared rewrites a prepared statement and returns the parameter
+// count. ctx may carry the target PG database (WithDatabase).
+func (r *Rewriter) RewritePrepared(ctx context.Context, sql string) (string, int, error) {
+	rewritten, err := r.Rewrite(ctx, sql)
 	if err != nil {
 		return "", 0, err
 	}

@@ -35,6 +35,7 @@ type IdentifierCaseCache struct {
 	ttl       time.Duration
 	src       CatalogQuerier
 	defaultDB string // database name the pool serves by default
+	onRefresh func(db string, err error)
 }
 
 // NewIdentifierCaseCache creates a cache over the given catalog source
@@ -51,26 +52,28 @@ func NewIdentifierCaseCache(src CatalogQuerier, defaultDB string) *IdentifierCas
 }
 
 // Resolver returns the identifier-case lookup used by the SQL rewriter.
-// The database context (the pool's default database) is fixed at
-// construction; multi-database sessions resolve through their own session
-// connections on cache miss via the same underlying source.
-func (c *IdentifierCaseCache) Resolver() func(string) (string, bool) {
-	return func(lowercased string) (string, bool) {
-		return c.lookup(lowercased)
+// database comes from the rewrite context (the session's current PG
+// database); an empty database falls back to the configured default.
+// Catalogs are loaded and cached per database.
+func (c *IdentifierCaseCache) Resolver() func(database, lowercased string) (string, bool) {
+	return func(database, lowercased string) (string, bool) {
+		return c.lookup(database, lowercased)
 	}
 }
 
-func (c *IdentifierCaseCache) lookup(lowercased string) (string, bool) {
-	db := c.dbKey()
+func (c *IdentifierCaseCache) lookup(database, lowercased string) (string, bool) {
+	if database == "" {
+		database = c.dbKey()
+	}
 
 	c.mu.RLock()
-	m, ok := c.byDB[db]
-	fresh := ok && time.Since(c.loads[db]) < c.ttl
+	m, ok := c.byDB[database]
+	fresh := ok && time.Since(c.loads[database]) < c.ttl
 	c.mu.RUnlock()
 	if !fresh {
-		c.refresh(db)
+		c.refresh(database)
 		c.mu.RLock()
-		m = c.byDB[db]
+		m = c.byDB[database]
 		c.mu.RUnlock()
 	}
 	if m == nil {
@@ -88,9 +91,26 @@ func (c *IdentifierCaseCache) dbKey() string {
 	return "_default_"
 }
 
+// Invalidate drops the cached map for every database, so the next lookup
+// reloads the catalog. Called on DDL (CREATE/ALTER/DROP TABLE): newly
+// created or renamed columns must be visible to the resolver immediately,
+// not after the TTL (observed: Save creating user rows failed with
+// `column "id" does not exist` against tables created after the cache
+// was loaded).
+func (c *IdentifierCaseCache) Invalidate() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.byDB = make(map[string]map[string]string)
+	c.loads = make(map[string]time.Time)
+}
+
 // refresh reloads the identifier-casing map for one database. On any
 // failure the previous map stays (stale beats empty) and the next lookup
-// retries after the TTL.
+// retries after the TTL. Load results are observable via Stats; the
+// onRefresh hook (optional) lets the process log load failures — a
+// silent empty cache turns the resolver into a no-op and client casing
+// flows through untouched (observed: Save failing with
+// `column "id" does not exist` with no error anywhere).
 func (c *IdentifierCaseCache) refresh(db string) {
 	m := make(map[string]string)
 	err := c.src.QueryCatalog(context.Background(), db, `
@@ -126,6 +146,9 @@ func (c *IdentifierCaseCache) refresh(db string) {
 		return nil
 	})
 	if err != nil {
+		if c.onRefresh != nil {
+			c.onRefresh(db, err)
+		}
 		return
 	}
 
@@ -133,6 +156,25 @@ func (c *IdentifierCaseCache) refresh(db string) {
 	c.byDB[db] = m
 	c.loads[db] = time.Now()
 	c.mu.Unlock()
+	if c.onRefresh != nil {
+		c.onRefresh(db, nil)
+	}
+}
+
+// SetOnRefresh installs a load-observer (typically a logger callback).
+func (c *IdentifierCaseCache) SetOnRefresh(fn func(db string, err error)) {
+	c.onRefresh = fn
+}
+
+// Stats reports (databases loaded, total identifiers) for observability.
+func (c *IdentifierCaseCache) Stats() (int, int) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	total := 0
+	for _, m := range c.byDB {
+		total += len(m)
+	}
+	return len(c.byDB), total
 }
 
 func lowerASCII(s string) string {

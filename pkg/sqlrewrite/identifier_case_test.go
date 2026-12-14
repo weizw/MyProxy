@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -9,27 +10,32 @@ import (
 
 // MySQL identifier lookups are case-insensitive; PostgreSQL matches QUOTED
 // identifiers case-sensitively, and the migrated schema PRESERVES camelCase
-// ("CreateTime", "Status" stored with case). The only casing that always
-// matches every client spelling (A.STATUS, b.`Status`, ...CreateTime) is
-// the catalog's own — so the rewriter maps quoted identifiers to the
-// stored casing via an IdentifierResolver (NewRewriterWithResolver).
-// Without a resolver (unit tests, no-pool deployments) identifiers pass
-// through unchanged.
+// ("CreateTime", "Status" stored with case) in td_merchant/td_conf while
+// nacos stores lowercase names. The only casing that always matches every
+// client spelling (A.STATUS, b.`Status`, ...CreateTime) is the target
+// database catalog's own — so the rewriter maps quoted identifiers to the
+// stored casing via an IdentifierResolver (NewRewriterWithResolver),
+// consulted with the database carried in the rewrite context.
 
 func TestRewrite_IdentifierCaseResolution(t *testing.T) {
-	// Catalog stores: merchants_info(status, "CreateTime", AppName), t(Status)
-	resolver := func(lowercased string) (string, bool) {
+	// Catalog for td_merchant: merchants_info(status, "CreateTime", AppName), t(Status)
+	resolver := func(database, lowercased string) (string, bool) {
+		if database != "td_merchant" {
+			return "", false
+		}
 		m := map[string]string{
-			"status":        "Status",
-			"createtime":    "CreateTime",
-			"appname":       "AppName",
+			"status":         "Status",
+			"createtime":     "CreateTime",
+			"appname":        "AppName",
 			"merchants_info": "merchants_info",
-			"t":             "t",
+			"t":              "t",
 		}
 		v, ok := m[lowercased]
 		return v, ok
 	}
 	r := NewRewriterWithResolver(true, resolver)
+
+	ctx := WithDatabase(context.Background(), "td_merchant")
 
 	testCases := []struct {
 		name string
@@ -72,11 +78,41 @@ func TestRewrite_IdentifierCaseResolution(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			pgSQL, err := r.Rewrite(tc.in)
+			pgSQL, err := r.Rewrite(ctx, tc.in)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, pgSQL)
 		})
 	}
+}
+
+// A different database in the context consults a different catalog: the
+// same resolver mapping "id" for nacos but not td_merchant is the exact
+// production situation (nacos DDL is lowercase, td_* store "Id").
+func TestRewrite_IdentifierCasePerDatabase(t *testing.T) {
+	resolver := func(database, lowercased string) (string, bool) {
+		if database == "nacos" && lowercased == "id" {
+			return "id", true
+		}
+		if database == "td_conf" && lowercased == "id" {
+			return "Id", true
+		}
+		return "", false
+	}
+	r := NewRewriterWithResolver(true, resolver)
+
+	pgSQL, err := r.Rewrite(WithDatabase(context.Background(), "nacos"), "SELECT id FROM t")
+	require.NoError(t, err)
+	assert.Equal(t, `SELECT "id" FROM "t"`, pgSQL)
+
+	pgSQL, err = r.Rewrite(WithDatabase(context.Background(), "td_conf"), "SELECT id FROM t")
+	require.NoError(t, err)
+	assert.Equal(t, `SELECT "Id" FROM "t"`, pgSQL)
+
+	// No database annotation (empty ctx): resolver receives "" and keeps
+	// the client's casing.
+	pgSQL, err = r.Rewrite(context.Background(), "SELECT id FROM t")
+	require.NoError(t, err)
+	assert.Equal(t, `SELECT "id" FROM "t"`, pgSQL)
 }
 
 // Without a resolver, identifiers keep the client's casing verbatim
@@ -84,7 +120,7 @@ func TestRewrite_IdentifierCaseResolution(t *testing.T) {
 func TestRewrite_IdentifierCaseNoResolver(t *testing.T) {
 	r := NewRewriter(true)
 
-	pgSQL, err := r.Rewrite("SELECT A.STATUS FROM merchants_info A")
+	pgSQL, err := r.Rewrite(context.Background(), "SELECT A.STATUS FROM merchants_info A")
 	require.NoError(t, err)
 	assert.Contains(t, pgSQL, `"A"."STATUS"`)
 }

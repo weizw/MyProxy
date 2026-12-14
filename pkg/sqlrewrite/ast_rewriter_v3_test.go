@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -29,7 +30,7 @@ func TestASTRewriter_SimpleSelect(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := rewriter.Rewrite(tt.mysql)
+			result, err := rewriter.Rewrite(context.Background(), tt.mysql)
 			require.NoError(t, err, "Rewrite should not error")
 
 			// Since AST-generated SQL may have format differences, we only verify no errors
@@ -64,7 +65,7 @@ func TestASTRewriter_Placeholders(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := rewriter.Rewrite(tt.mysql)
+			result, err := rewriter.Rewrite(context.Background(), tt.mysql)
 			require.NoError(t, err, "Rewrite should not error")
 
 			// Verify placeholders converted to $1, $2 format
@@ -95,7 +96,7 @@ func TestASTRewriter_Functions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := rewriter.Rewrite(tt.mysql)
+			result, err := rewriter.Rewrite(context.Background(), tt.mysql)
 			require.NoError(t, err, "Rewrite should not error")
 
 			assert.NotEmpty(t, result, "Rewrite result should not be empty")
@@ -129,7 +130,7 @@ func TestASTRewriter_INSERT(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := rewriter.Rewrite(tt.mysql)
+			result, err := rewriter.Rewrite(context.Background(), tt.mysql)
 			require.NoError(t, err, "Rewrite should not error")
 
 			assert.NotEmpty(t, result, "Rewrite result should not be empty")
@@ -159,7 +160,7 @@ func TestASTRewriter_UPDATE(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := rewriter.Rewrite(tt.mysql)
+			result, err := rewriter.Rewrite(context.Background(), tt.mysql)
 			require.NoError(t, err, "Rewrite should not error")
 
 			assert.NotEmpty(t, result, "Rewrite result should not be empty")
@@ -189,7 +190,7 @@ func TestASTRewriter_DELETE(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := rewriter.Rewrite(tt.mysql)
+			result, err := rewriter.Rewrite(context.Background(), tt.mysql)
 			require.NoError(t, err, "Rewrite should not error")
 
 			assert.NotEmpty(t, result, "Rewrite result should not be empty")
@@ -206,7 +207,7 @@ func TestASTRewriter_EnableDisable(t *testing.T) {
 	t.Run("Enabled state", func(t *testing.T) {
 		assert.True(t, rewriter.IsEnabled(), "Should be enabled by default")
 
-		result, err := rewriter.Rewrite("SELECT 1")
+		result, err := rewriter.Rewrite(context.Background(), "SELECT 1")
 		require.NoError(t, err)
 		assert.NotEmpty(t, result)
 	})
@@ -216,7 +217,7 @@ func TestASTRewriter_EnableDisable(t *testing.T) {
 		assert.False(t, rewriter.IsEnabled(), "Should be disabled")
 
 		sql := "SELECT 1"
-		result, err := rewriter.Rewrite(sql)
+		result, err := rewriter.Rewrite(context.Background(), sql)
 		require.NoError(t, err)
 		assert.Equal(t, sql, result, "Should return original SQL when disabled")
 	})
@@ -236,7 +237,7 @@ func TestASTRewriter_BatchRewrite(t *testing.T) {
 		"UPDATE users SET name = ? WHERE id = ?",
 	}
 
-	results, err := rewriter.RewriteBatch(sqls)
+	results, err := rewriter.RewriteBatch(context.Background(), sqls)
 	require.NoError(t, err, "Batch rewrite should not error")
 	assert.Len(t, results, len(sqls), "Result count should match")
 
@@ -265,7 +266,7 @@ func TestASTRewriter_ErrorHandling(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := rewriter.Rewrite(tt.mysql)
+			_, err := rewriter.Rewrite(context.Background(), tt.mysql)
 			assert.Error(t, err, "Should return error")
 			t.Logf("Error: %v", err)
 		})
@@ -299,7 +300,7 @@ func TestASTRewriter_ManyPlaceholders(t *testing.T) {
 			}
 			sql := "SELECT * FROM item WHERE i_id IN (" + placeholders + ")"
 
-			result, err := rewriter.Rewrite(sql)
+			result, err := rewriter.Rewrite(context.Background(), sql)
 			require.NoError(t, err, "Rewrite should handle %d placeholders", tt.placeholderCnt)
 			assert.NotEmpty(t, result)
 			assert.Contains(t, result, "$1", "Should contain $1 placeholder")
@@ -333,7 +334,7 @@ func TestASTRewriter_MultiRowINSERT(t *testing.T) {
 			}
 			sql := "INSERT INTO test (a,b,c) VALUES " + values
 
-			result, err := rewriter.Rewrite(sql)
+			result, err := rewriter.Rewrite(context.Background(), sql)
 			require.NoError(t, err, "Rewrite should handle %d rows INSERT", tt.rowsCnt)
 			assert.NotEmpty(t, result)
 			assert.Contains(t, result, "$1", "Should contain $1 placeholder")
@@ -366,7 +367,7 @@ func TestASTRewriter_TupleINClause(t *testing.T) {
 			}
 			sql := "SELECT * FROM stock WHERE (s_w_id, s_i_id) IN (" + tuples + ")"
 
-			result, err := rewriter.Rewrite(sql)
+			result, err := rewriter.Rewrite(context.Background(), sql)
 			require.NoError(t, err, "Rewrite should handle %d tuples", tt.tupleCnt)
 			assert.NotEmpty(t, result)
 			t.Logf("Input tuples: %d, Output: %s...", tt.tupleCnt, result[:min(100, len(result))])
@@ -400,7 +401,7 @@ func TestRewriter_StripTiDBSyntax(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := rewriter.Rewrite(tt.input)
+			result, err := rewriter.Rewrite(context.Background(), tt.input)
 			// Note: CREATE TABLE might fail in AST rewriter due to other syntax differences,
 			// but fallback should handle it
 			if err == nil {
@@ -420,7 +421,7 @@ func TestRewriter_Fallback(t *testing.T) {
 	// SQL that will fail parser but fallback should handle
 	sql := "SELECT `id`, `name` FROM `users`"
 
-	result, err := rewriter.Rewrite(sql)
+	result, err := rewriter.Rewrite(context.Background(), sql)
 	require.NoError(t, err, "Rewrite should not error even with fallback")
 	assert.NotEmpty(t, result)
 	// Fallback converts backticks to double quotes
@@ -443,7 +444,7 @@ func BenchmarkASTRewriter_SimpleSelect(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = rewriter.Rewrite(sql)
+		_, _ = rewriter.Rewrite(context.Background(), sql)
 	}
 }
 
@@ -453,7 +454,7 @@ func BenchmarkASTRewriter_ComplexSelect(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = rewriter.Rewrite(sql)
+		_, _ = rewriter.Rewrite(context.Background(), sql)
 	}
 }
 
@@ -463,6 +464,6 @@ func BenchmarkASTRewriter_INSERT(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = rewriter.Rewrite(sql)
+		_, _ = rewriter.Rewrite(context.Background(), sql)
 	}
 }

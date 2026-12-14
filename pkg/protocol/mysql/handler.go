@@ -33,6 +33,7 @@ type Handler struct {
 	typeMapper       *mapper.TypeMapper
 	errorMapper      *mapper.ErrorMapper
 	showEmulator     *mapper.ShowEmulator
+	identCache       *mapper.IdentifierCaseCache // identifier-case catalog cache (DDL-invalidated)
 	replAdmin  *admin.ReplicationAdmin
 	metrics    *observability.Metrics
 	logger     *observability.Logger
@@ -48,12 +49,14 @@ func NewHandler(
 	logger *observability.Logger,
 	debugSQL bool,
 	replServer *replication.Server,
+	identCache *mapper.IdentifierCaseCache,
 ) *Handler {
 	return &Handler{
 		pgPool:           pgPool,
 		sessionMgr:       sessionMgr,
 		rewriter:         rewriter,
 		stmtParser:       sqlrewrite.NewStmtParser(),
+		identCache:       identCache,
 		typeMapper:       mapper.NewTypeMapper(),
 		errorMapper:      mapper.NewErrorMapper(),
 		showEmulator:     mapper.NewShowEmulator(),
@@ -423,7 +426,12 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 		}
 	}
 
-	rewrittenSQL, err := ch.handler.rewriter.Rewrite(query)
+	// Target database annotation: the identifier-case resolver consults
+	// the catalog of the database this session is attached to (nacos
+	// stores lowercase names, td_merchant/td_conf store camelCase).
+	rewriteCtx := sqlrewrite.WithDatabase(ctx, ch.currentDatabase())
+
+	rewrittenSQL, err := ch.handler.rewriter.Rewrite(rewriteCtx, query)
 	if err != nil {
 		ch.handler.metrics.IncErrors("rewrite")
 		// Rewrite failures were previously returned to the client silently:
@@ -532,18 +540,21 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 				if tableName != "" && columnName != "" {
 					ch.session.MarkTableHasAutoIncrement(tableName, columnName)
 				}
+				ch.invalidateIdentifierCache()
 			} else if strings.HasPrefix(upperQuery, "ALTER TABLE") {
 				// ALTER TABLE may change AUTO_INCREMENT columns
 				tableName := extractAlterTableName(query)
 				if tableName != "" {
 					schema.GetGlobalCache().InvalidateTable(ch.session.CacheSchemaName(), tableName)
 				}
+				ch.invalidateIdentifierCache()
 			} else if strings.HasPrefix(upperQuery, "DROP TABLE") {
 				// DROP TABLE removes the table
 				tableName := extractDropTableName(query)
 				if tableName != "" {
 					schema.GetGlobalCache().InvalidateTable(ch.session.CacheSchemaName(), tableName)
 				}
+				ch.invalidateIdentifierCache()
 			}
 		}
 
@@ -643,7 +654,8 @@ func (ch *ConnectionHandler) HandleStmtPrepare(query string) (int, int, interfac
 		return 0, 0, nil, err
 	}
 
-	rewrittenSQL, paramCount, err := ch.handler.rewriter.RewritePrepared(query)
+	rewrittenSQL, paramCount, err := ch.handler.rewriter.RewritePrepared(
+		sqlrewrite.WithDatabase(ctx, ch.currentDatabase()), query)
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -889,6 +901,15 @@ func (ch *ConnectionHandler) HandleOtherCommand(cmd byte, data []byte) error {
 		return ch.handleRegisterSlave(data)
 	default:
 		return mysql.NewError(mysql.ER_UNKNOWN_COM_ERROR, fmt.Sprintf("command %d not supported", cmd))
+	}
+}
+
+// invalidateIdentifierCache drops the identifier-case catalog cache on
+// DDL: newly created/renamed columns must be resolvable immediately, not
+// after the cache TTL.
+func (ch *ConnectionHandler) invalidateIdentifierCache() {
+	if ch.handler.identCache != nil {
+		ch.handler.identCache.Invalidate()
 	}
 }
 

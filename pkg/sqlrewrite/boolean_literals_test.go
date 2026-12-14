@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -75,7 +76,7 @@ func TestPostProcess_BooleanLiterals(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, g.PostProcess(tc.in))
+			assert.Equal(t, tc.want, g.PostProcess(context.Background(), tc.in))
 		})
 	}
 }
@@ -87,5 +88,5 @@ func TestPostProcess_BooleanLiteralsNotInJoin(t *testing.T) {
 	// pipeline (backticks converted, identifiers quoted).
 	in := `SELECT "prj"."id" FROM "projects" "prj" JOIN "project_permissions" "prm" ON "prj"."id"="prm"."project_id" WHERE "prj"."active"=true`
 	want := `SELECT "prj"."id" FROM "projects" "prj" JOIN "project_permissions" "prm" ON "prj"."id"="prm"."project_id" WHERE "prj"."active"=1`
-	assert.Equal(t, want, g.PostProcess(in))
+	assert.Equal(t, want, g.PostProcess(context.Background(), in))
 }

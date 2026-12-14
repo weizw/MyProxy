@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -22,7 +23,7 @@ func TestPostProcess_DeleteLimitWithWhere(t *testing.T) {
 
 	in := "DELETE FROM his_config_info WHERE gmt_modified < '2026-11-07 00:39:21.0' LIMIT 1000"
 	want := "DELETE FROM his_config_info WHERE ctid IN (SELECT ctid FROM his_config_info WHERE gmt_modified < '2026-11-07 00:39:21.0' LIMIT 1000)"
-	assert.Equal(t, want, g.PostProcess(in))
+	assert.Equal(t, want, g.PostProcess(context.Background(), in))
 }
 
 func TestPostProcess_DeleteLimitNoWhere(t *testing.T) {
@@ -30,7 +31,7 @@ func TestPostProcess_DeleteLimitNoWhere(t *testing.T) {
 
 	in := "DELETE FROM logs LIMIT 500"
 	want := "DELETE FROM logs WHERE ctid IN (SELECT ctid FROM logs LIMIT 500)"
-	assert.Equal(t, want, g.PostProcess(in))
+	assert.Equal(t, want, g.PostProcess(context.Background(), in))
 }
 
 func TestPostProcess_DeleteLimitQuotedIdentifiers(t *testing.T) {
@@ -42,11 +43,11 @@ func TestPostProcess_DeleteLimitQuotedIdentifiers(t *testing.T) {
 
 	in := `DELETE FROM "his_config_info" WHERE gmt_modified < '2026-11-07 00:39:21.0' LIMIT 1000`
 	want := `DELETE FROM "his_config_info" WHERE ctid IN (SELECT ctid FROM "his_config_info" WHERE gmt_modified < '2026-11-07 00:39:21.0' LIMIT 1000)`
-	assert.Equal(t, want, g.PostProcess(in))
+	assert.Equal(t, want, g.PostProcess(context.Background(), in))
 
 	in = "DELETE FROM `nacos`.`logs` LIMIT 10"
 	want = `DELETE FROM "nacos"."logs" WHERE ctid IN (SELECT ctid FROM "nacos"."logs" LIMIT 10)`
-	assert.Equal(t, want, g.PostProcess(in))
+	assert.Equal(t, want, g.PostProcess(context.Background(), in))
 }
 
 func TestPostProcess_DeleteLimitLowercaseAndSemicolon(t *testing.T) {
@@ -54,14 +55,14 @@ func TestPostProcess_DeleteLimitLowercaseAndSemicolon(t *testing.T) {
 
 	in := "delete from his_config_info where gmt_modified < '2026-01-01' limit 25;"
 	want := "delete from his_config_info WHERE ctid IN (SELECT ctid FROM his_config_info WHERE gmt_modified < '2026-01-01' LIMIT 25)"
-	assert.Equal(t, want, g.PostProcess(in))
+	assert.Equal(t, want, g.PostProcess(context.Background(), in))
 }
 
 func TestPostProcess_DeleteWithoutLimitUntouched(t *testing.T) {
 	g := NewPGGenerator()
 
 	in := "DELETE FROM his_config_info WHERE gmt_modified < '2026-11-07 00:39:21.0'"
-	assert.Equal(t, in, g.PostProcess(in))
+	assert.Equal(t, in, g.PostProcess(context.Background(), in))
 }
 
 func TestPostProcess_DeleteLimitWithNestedLimitUntouched(t *testing.T) {
@@ -70,7 +71,7 @@ func TestPostProcess_DeleteLimitWithNestedLimitUntouched(t *testing.T) {
 	g := NewPGGenerator()
 
 	in := "DELETE FROM t WHERE id IN (SELECT id FROM s LIMIT 5) LIMIT 10"
-	assert.Equal(t, in, g.PostProcess(in))
+	assert.Equal(t, in, g.PostProcess(context.Background(), in))
 }
 
 func TestRewrite_DeleteLimitEndToEnd(t *testing.T) {
@@ -79,7 +80,7 @@ func TestRewrite_DeleteLimitEndToEnd(t *testing.T) {
 	r := NewRewriter(true)
 
 	sql := "DELETE FROM his_config_info WHERE gmt_modified < '2026-11-07 00:39:21.0' LIMIT 1000"
-	pgSQL, err := r.Rewrite(sql)
+	pgSQL, err := r.Rewrite(context.Background(), sql)
 	require.NoError(t, err)
 	assert.Contains(t, pgSQL, "ctid IN")
 	assert.Contains(t, pgSQL, "LIMIT 1000")

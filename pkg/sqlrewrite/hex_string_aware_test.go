@@ -1,6 +1,7 @@
 package sqlrewrite
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -97,11 +98,11 @@ func TestPostProcess_TableOptionsOnlyInDDL(t *testing.T) {
 
 	// charset= inside a string literal must survive (nacos gateway config).
 	in := `INSERT INTO t (content) VALUES ('Server=sd-mysql;Port=3306;charset=utf8mb4;UID=root')`
-	assert.Equal(t, in, g.PostProcess(in))
+	assert.Equal(t, in, g.PostProcess(context.Background(), in))
 
 	// DDL table options are still removed.
 	ddl := "CREATE TABLE t (id INT) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-	out := g.PostProcess(ddl)
+	out := g.PostProcess(context.Background(), ddl)
 	assert.NotContains(t, out, "ENGINE")
 	assert.NotContains(t, out, "CHARSET")
 }
