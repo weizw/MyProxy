@@ -179,11 +179,19 @@ func (p *Pool) DefaultDatabase() string {
 // given database ("" = the configured default) and streams rows to fn.
 // Implements mapper.CatalogQuerier for the identifier-case resolver. The
 // temporary connection never disturbs session connections or search_path.
+//
+// The catalog connection deliberately uses the extended (binary/describe)
+// protocol, NOT the Simple Protocol used by session connections: on
+// Vastbase/openGauss, catalog queries (pg_attribute et al.) under the
+// simple protocol intermittently decode rows as
+// "number of field descriptions must equal number of values, got 2 and 0"
+// (observed on td_conf; every identifier lookup then failed and retried).
+// The extended protocol's explicit RowDescribe makes row decoding exact.
 func (p *Pool) QueryCatalog(ctx context.Context, database, sql string, fn func(rows pgx.Rows) error) error {
 	if database == "" {
 		database = p.config.Database
 	}
-	conn, err := p.ConnectTemporary(ctx, database)
+	conn, err := p.connectCatalog(ctx, database)
 	if err != nil {
 		return err
 	}
@@ -198,6 +206,32 @@ func (p *Pool) QueryCatalog(ctx context.Context, database, sql string, fn func(r
 		return err
 	}
 	return rows.Err()
+}
+
+// connectCatalog opens a dedicated connection configured for the extended
+// protocol (see QueryCatalog for why it differs from connectDedicated).
+func (p *Pool) connectCatalog(ctx context.Context, database string) (*pgx.Conn, error) {
+	connString := fmt.Sprintf(
+		"postgres://%s:%s@%s:%d/%s?sslmode=%s",
+		p.config.User,
+		p.config.Password,
+		p.config.Host,
+		p.config.Port,
+		database,
+		p.config.SSLMode,
+	)
+	connConfig, err := pgx.ParseConfig(connString)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse connection string: %w", err)
+	}
+	// Default mode (extended protocol with statement description).
+	connConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+
+	conn, err := pgx.ConnectConfig(ctx, connConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create catalog connection: %w", err)
+	}
+	return conn, nil
 }
 
 // ConnectTemporary opens a standalone connection to the given database,
