@@ -175,19 +175,22 @@ func (p *Pool) DefaultDatabase() string {
 	return p.config.Database
 }
 
-// QueryCatalog runs a one-shot query on a standalone connection to the
-// given database ("" = the configured default) and streams rows to fn.
-// Implements mapper.CatalogQuerier for the identifier-case resolver. The
-// temporary connection never disturbs session connections or search_path.
+// QueryCatalog runs a one-shot catalog query on a standalone connection
+// to the given database ("" = the configured default) and invokes onRow
+// for each result row with its two string columns. It implements
+// mapper.CatalogQuerier for the identifier-case resolver; the temporary
+// connection never disturbs session connections or search_path.
 //
-// The catalog connection deliberately uses the extended (binary/describe)
-// protocol, NOT the Simple Protocol used by session connections: on
-// Vastbase/openGauss, catalog queries (pg_attribute et al.) under the
-// simple protocol intermittently decode rows as
-// "number of field descriptions must equal number of values, got 2 and 0"
-// (observed on td_conf; every identifier lookup then failed and retried).
-// The extended protocol's explicit RowDescribe makes row decoding exact.
-func (p *Pool) QueryCatalog(ctx context.Context, database, sql string, fn func(rows pgx.Rows) error) error {
+// Row iteration (Next/Scan) lives HERE by design: the earlier contract
+// handed raw pgx.Rows to the caller, whose callback scanned without
+// calling Next — pgx rejects that with "number of field descriptions
+// must equal number of values" (values stay empty until Next), so every
+// catalog load failed and the resolver degraded to a no-op.
+//
+// The catalog connection uses the extended protocol (not the Simple
+// Protocol of session connections): explicit Parse/Describe/Bind/Execute
+// gives exact row descriptions for one-shot metadata reads.
+func (p *Pool) QueryCatalog(ctx context.Context, database, sql string, onRow func(table, column string) error) error {
 	if database == "" {
 		database = p.config.Database
 	}
@@ -202,8 +205,15 @@ func (p *Pool) QueryCatalog(ctx context.Context, database, sql string, fn func(r
 		return err
 	}
 	defer rows.Close()
-	if err := fn(rows); err != nil {
-		return err
+
+	for rows.Next() {
+		var table, column string
+		if err := rows.Scan(&table, &column); err != nil {
+			return err
+		}
+		if err := onRow(table, column); err != nil {
+			return err
+		}
 	}
 	return rows.Err()
 }
