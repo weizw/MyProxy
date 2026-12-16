@@ -481,24 +481,37 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 					return nil, mysql.NewError(errorCode, errorMsg)
 				}
 				defer rows.Close()
-				// Get the returned ID
-				if rows.Next() {
-					var id int64
-					if err := rows.Scan(&id); err == nil {
-						lastInsertID = uint64(id)
-					} else {
-						// Previously swallowed: a scan failure silently left
-						// insert_id 0 in the OK packet, breaking Connector/J
-						// getGeneratedKeys (nacos "insert config_info fail").
-						ch.handler.logger.Warn("RETURNING id scan failed",
-							zap.String("table", tableName),
-							zap.Error(err))
+				// Count RETURNING rows to report the TRUE affected count:
+				// multi-row VALUES inserts affect N rows, and clients use
+				// the OK packet's affected_rows for batch verification.
+				// (Previously hardcoded to 1 regardless of inserted rows.)
+				returnedRows := int64(0)
+				for rows.Next() {
+					returnedRows++
+					if returnedRows == 1 {
+						var id int64
+						if err := rows.Scan(&id); err == nil {
+							lastInsertID = uint64(id)
+						} else {
+							// Previously swallowed: a scan failure silently left
+							// insert_id 0 in the OK packet, breaking Connector/J
+							// getGeneratedKeys (nacos "insert config_info fail").
+							ch.handler.logger.Warn("RETURNING id scan failed",
+								zap.String("table", tableName),
+								zap.Error(err))
+						}
 					}
-				} else {
+				}
+				if returnedRows == 0 {
 					ch.handler.logger.Warn("INSERT RETURNING produced no rows",
 						zap.String("table", tableName))
 				}
-				rowsAffected = 1 // INSERT with RETURNING always affects 1 row if successful
+				rowsAffected = returnedRows
+				if err := rows.Err(); err != nil {
+					ch.handler.metrics.IncErrors("query")
+					errorCode, errorMsg := ch.handler.errorMapper.MapError(err)
+					return nil, mysql.NewError(errorCode, errorMsg)
+				}
 			} else {
 				// Table doesn't have AUTO_INCREMENT or already has RETURNING, just execute
 				cmdTag, err := ch.pgConn.Exec(ctx, rewrittenSQL)
@@ -783,24 +796,34 @@ func (ch *ConnectionHandler) HandleStmtExecute(data interface{}, query string, a
 					return nil, mysql.NewError(errorCode, errorMsg)
 				}
 				defer rows.Close()
-				// Get the returned ID
-				if rows.Next() {
-					var id int64
-					if err := rows.Scan(&id); err == nil {
-						lastInsertID = uint64(id)
-					} else {
-						// Previously swallowed: a scan failure silently left
-						// insert_id 0 in the OK packet, breaking Connector/J
-						// getGeneratedKeys.
-						ch.handler.logger.Warn("RETURNING id scan failed",
-							zap.String("table", tableName),
-							zap.Error(err))
+				// Count RETURNING rows to report the TRUE affected count
+				// (multi-row inserts affect N rows; previously hardcoded 1).
+				returnedRows := int64(0)
+				for rows.Next() {
+					returnedRows++
+					if returnedRows == 1 {
+						var id int64
+						if err := rows.Scan(&id); err == nil {
+							lastInsertID = uint64(id)
+						} else {
+							// Previously swallowed: a scan failure silently left
+							// insert_id 0 in the OK packet, breaking Connector/J
+							// getGeneratedKeys.
+							ch.handler.logger.Warn("RETURNING id scan failed",
+								zap.String("table", tableName),
+								zap.Error(err))
+						}
 					}
-				} else {
+				}
+				if returnedRows == 0 {
 					ch.handler.logger.Warn("INSERT RETURNING produced no rows",
 						zap.String("table", tableName))
 				}
-				rowsAffected = 1 // INSERT with RETURNING always affects 1 row if successful
+				rowsAffected = returnedRows
+				if err := rows.Err(); err != nil {
+					errorCode, errorMsg := ch.handler.errorMapper.MapError(err)
+					return nil, mysql.NewError(errorCode, errorMsg)
+				}
 			} else {
 				// Table doesn't have AUTO_INCREMENT or already has RETURNING, just execute
 				cmdTag, err := ch.pgConn.Exec(ctx, stmtSQL, convertedArgs...)
