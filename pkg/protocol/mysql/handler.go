@@ -472,7 +472,7 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 
 			if autoIncrColumn != "" && !strings.Contains(strings.ToUpper(rewrittenSQL), "RETURNING") {
 				// Table has AUTO_INCREMENT, use RETURNING to get the inserted ID
-				returningSQL := rewrittenSQL + " RETURNING " + autoIncrColumn
+				returningSQL := rewrittenSQL + buildReturningClause(autoIncrColumn)
 				rows, err := ch.pgConn.Query(ctx, returningSQL)
 				if err != nil {
 					ch.handler.metrics.IncErrors("query")
@@ -776,7 +776,7 @@ func (ch *ConnectionHandler) HandleStmtExecute(data interface{}, query string, a
 
 			if autoIncrColumn != "" && !strings.Contains(strings.ToUpper(stmtSQL), "RETURNING") {
 				// Table has AUTO_INCREMENT, use RETURNING to get the inserted ID
-				returningSQL := stmtSQL + " RETURNING " + autoIncrColumn
+				returningSQL := stmtSQL + buildReturningClause(autoIncrColumn)
 				rows, err := ch.pgConn.Query(ctx, returningSQL, convertedArgs...)
 				if err != nil {
 					errorCode, errorMsg := ch.handler.errorMapper.MapError(err)
@@ -1569,13 +1569,52 @@ func (ch *ConnectionHandler) handleSelectDatabase(ctx context.Context, query str
 // reference) and breaks every JDBC connection.
 // Returns (result, true) if handled, (nil, false) if not a variable query.
 func (ch *ConnectionHandler) handleSelectVariable(ctx context.Context, query string) (*mysql.Result, bool) {
+	// @@IDENTITY (and its @@session.identity alias): NPoco's Insert
+	// appends `SELECT @@IDENTITY AS NewID` after every insert to fetch
+	// the auto-increment key. The value is per-session and dynamic, so
+	// answer it by querying lastval() on the session connection — the PG
+	// equivalent of MySQL's connection-scoped identity semantic. An
+	// unmapped @@variable used to fall through to PostgreSQL, whose
+	// parser died on the token (observed: `column "id" does not exist`,
+	// TD.Config ModuleService.Get).
+	//
+	// This MUST run before the multi-variable list below: the generic
+	// list parser also accepts `@@IDENTITY AS NewID` and used to answer
+	// first, returning the registry's empty static value as NULL to the
+	// client (observed: NewID came back null after every insert).
+	varInfo := ch.handler.stmtParser.ParseSelectVariable(query)
+	if varInfo != nil && strings.EqualFold(varInfo.VarName, "identity") {
+		var id int64
+		if err := ch.pgConn.QueryRow(ctx, "SELECT lastval()").Scan(&id); err != nil {
+			// No lastval yet on this connection (nothing inserted):
+			// MySQL answers 0 rather than erroring.
+			id = 0
+		}
+		columnName := "@@identity"
+		if varInfo.IsGlobal {
+			columnName = "@@global.identity"
+		}
+		rs, err := mysql.BuildSimpleResultset(
+			[]string{columnName},
+			[][]interface{}{{id}},
+			false,
+		)
+		if err != nil {
+			return nil, false
+		}
+		return &mysql.Result{Status: 0, Resultset: rs}, true
+	}
+
+	// Multi-variable handshake queries (SELECT @@a AS x, @@b AS y, ...):
+	// answered from the registry in one row. (Anything handled here must
+	// not also carry a registry static value that would leak as NULL —
+	// that is exactly how @@IDENTITY used to answer empty.)
 	if items := mapper.ParseSelectVariableList(query); len(items) > 0 {
 		return ch.answerSelectVariables(ctx, items)
 	}
 
-	varInfo := ch.handler.stmtParser.ParseSelectVariable(query)
 	if varInfo == nil {
-		return nil, false
+		return nil, false // not a SELECT-@@variable shape at all
 	}
 
 	value, found, err := mapper.GetMySQLVarValue(ctx, ch.pgConn, varInfo.VarName)
@@ -1736,6 +1775,17 @@ func (ch *ConnectionHandler) handleKillCommand(ctx context.Context, query string
 
 	ch.handler.logger.LogQuery(ch.session.ID, ch.session.User, ch.session.ClientAddr, query, time.Since(startTime).Seconds(), 0, nil)
 	return &mysql.Result{Status: 0}, nil
+}
+
+// buildReturningClause renders the RETURNING clause for INSERT statements
+// fetching the auto-increment key. The column name comes from the schema
+// cache (pg_catalog's stored casing) and MUST be double-quoted: PostgreSQL
+// folds unquoted identifiers to lowercase, so a camelCase column like
+// td_conf's "Id" broke as `RETURNING Id` → `column "id" does not exist`
+// (databases storing lowercase names — nacos id, azkaban nid — survived
+// the bug because folding happened to match).
+func buildReturningClause(autoIncrColumn string) string {
+	return ` RETURNING "` + strings.ReplaceAll(autoIncrColumn, `"`, `""`) + `"`
 }
 
 // extractInsertTableName extracts the target table name from an INSERT
