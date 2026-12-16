@@ -249,6 +249,25 @@ func (ch *ConnectionHandler) HandleQuery(query string) (*mysql.Result, error) {
 	// and died on PostgreSQL with `syntax error at or near "VARIABLES"`).
 	query = mapper.StripLeadingComments(query)
 
+	// Multi-statement payloads: MySql.Data sends NPoco's Insert suffix as
+	// ONE COM_QUERY (`INSERT ...;\nSELECT @@IDENTITY AS NewID`); the
+	// rewrite pipeline below executes only the first parsed statement, and
+	// the dropped suffix surfaced as ExecuteScalar null → long.Parse crash
+	// in TD.Config. Split (string-aware), execute every statement, and
+	// return the LAST statement's result — that is what batch-mode clients
+	// (ExecuteScalar/DataReader.NextResult) consume after the OK packet.
+	if stmts := mapper.SplitStatements(query); len(stmts) > 1 {
+		var result *mysql.Result
+		var execErr error
+		for _, stmt := range stmts {
+			result, execErr = ch.HandleQuery(stmt)
+			if execErr != nil {
+				return nil, execErr // abort on first failure, like MySQL
+			}
+		}
+		return result, nil
+	}
+
 	// SHOW [FULL] TABLES and SHOW TABLE STATUS take a dedicated path: their
 	// FROM/IN name may refer to another cluster database, which must be
 	// resolved (and connected to) before the generic SHOW dispatcher runs.
